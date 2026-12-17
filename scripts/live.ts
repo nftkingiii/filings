@@ -39,13 +39,16 @@ const SCENARIOS: { name: string; path: string; query: Record<string, string> }[]
   { name: "vendor ambiguous Goldman Sachs", path: "/vendor-verify", query: { vendor: "Goldman Sachs", vat_number: "13-4019460" } },
   { name: "vendor unknown", path: "/vendor-verify", query: { vendor: "Quuxbarbaz Holdings Intergalactic", vat_number: "123456789" } },
   { name: "identity Apple", path: "/identity", query: { company: "Apple Inc." } },
+  { name: "identity headcount NVDA", path: "/identity", query: { company: "NVDA" } },
+  { name: "identity no Wikidata item", path: "/identity", query: { company: "Apple Hospitality REIT" } },
+  { name: "identity Wikidata item without P1128", path: "/identity", query: { company: "Plug Power" } },
   { name: "identity ticker MSFT", path: "/identity", query: { company: "MSFT" } },
   { name: "identity not an SEC registrant (GLEIF only)", path: "/identity", query: { company: "Tesco PLC" } },
   { name: "identity web domain refused", path: "/identity", query: { company: "apple.com" } },
   { name: "identity unknown", path: "/identity", query: { company: "Quuxbarbaz Holdings Intergalactic" } },
 ];
 
-const KEEP_NAMES = /apple|alphabet|microsoft|berkshire|tesla|quux|goldman/i;
+const KEEP_NAMES = /apple|alphabet|microsoft|berkshire|tesla|quux|goldman|nvidia|plug power/i;
 const FACT_TAGS = new Set([
   "Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet",
   "RevenuesNetOfInterestExpense", "NetIncomeLoss", "ProfitLoss", "EarningsPerShareDiluted", "EarningsPerShareBasic", "EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding",

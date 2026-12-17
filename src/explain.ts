@@ -86,9 +86,9 @@ export function explain(path: string, b: Body): { answer: string; confidence: nu
         b.lei ? `LEI ${b.lei}` : null,
       ].filter(Boolean);
       return {
-        answer: `${b.company}: ${bits.join("; ")}.${b.ultimate_parent_name ? ` Ultimate parent ${b.ultimate_parent_name}.` : ""} No headcount is published by these sources.`,
-        confidence: b.cik != null && b.lei ? 0.93 : 0.8,
-        reason: `Identity read from ${b.sources}; an entity is used only when its name pins to one registrant, and fields neither register holds (employee count, web domain unless the filer declared one) are left out rather than estimated.`,
+        answer: `${b.company}: ${bits.join("; ")}.${b.ultimate_parent_name ? ` Ultimate parent ${b.ultimate_parent_name}.` : ""} ${b.employee_count != null ? `Employees: ${num(b.employee_count, 0)}${b.employee_count_as_of ? ` as of ${b.employee_count_as_of}` : ""} (Wikidata).` : "No headcount is available for it."}`,
+        confidence: (b.cik != null && b.lei ? 0.93 : 0.8) - (b.employee_count != null ? 0.05 : 0),
+        reason: `Identity read from ${b.sources}; an entity is used only when its name pins to one registrant. ${b.employee_count != null ? "The headcount is the newest dated Wikidata employee statement (P1128) on the item matched by the company's LEI or SEC CIK, so it is community-maintained and can lag the company's own filings." : `Employee count is left out rather than estimated (${b.not_available}).`} Fields no source holds (web domain unless the filer declared one) are null.`,
       };
     }
     default:

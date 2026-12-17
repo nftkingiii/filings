@@ -15,7 +15,8 @@ description: >
   vendor to one SEC registrant and/or GLEIF entity and compares the tax id given with the identifiers those registers hold
   (SEC employer id, GLEIF registration number, LEI): a match is valid, a different US employer id is invalid, and a number
   no register holds is refused rather than guessed. Identity enrichment returns SIC industry, headquarters, CIK, tickers,
-  state of incorporation, LEI and parents; it publishes no headcount because neither register has one. No API keys.
+  state of incorporation, LEI and parents, plus the employee count Wikidata holds for the same LEI or SEC CIK (newest dated
+  value, with its date); with no confident item or no value the count is null and the reason is given, never guessed. No API keys.
 base_url: https://34-9-78-236.sslip.io/filings
 
 rate_limit_per_sec: 2
@@ -120,8 +121,9 @@ endpoints:
     method: GET
     description: >
       B2B_IDENTITY_ENRICHMENT_GENERAL. Company identity from SEC EDGAR and GLEIF: legal name, SIC industry, headquarters,
-      CIK, tickers, state of incorporation, LEI, jurisdiction, direct and ultimate parent. No employee count is returned
-      because neither source publishes one; a web domain as input is refused.
+      CIK, tickers, state of incorporation, LEI, jurisdiction, direct and ultimate parent, and employee_count with
+      employee_count_as_of from Wikidata (P1128) on the item matched by LEI or CIK. employee_count is null, with the reason in
+      not_available, when no item matches confidently or none has a value. A web domain as input is refused.
     intents: [B2B_IDENTITY_ENRICHMENT_GENERAL]
     params:
       query:
@@ -224,3 +226,5 @@ intent_mapping:
       domain: { path: domain }
       industry: { path: industry }
       headquarters: { path: headquarters }
+      employee_count: { path: employee_count }
+      employee_count_as_of: { path: employee_count_as_of }

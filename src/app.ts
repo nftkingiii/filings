@@ -5,6 +5,7 @@ import { createFilings } from "./filings.ts";
 import { createFinancials } from "./financials.ts";
 import { createIdentity } from "./identity.ts";
 import { createRegistry } from "./registry.ts";
+import { createWikidata } from "./wikidata.ts";
 import { createEnrich, createVendor } from "./vendor.ts";
 
 export const defaultCtx = (): Ctx => ({
@@ -23,7 +24,7 @@ export function createApp(ctx: Ctx = defaultCtx()) {
   const registry = createRegistry(ctx);
   const profile = createIdentity(ctx, edgar, registry);
   const vendor = createVendor(profile);
-  const enrich = createEnrich(profile);
+  const enrich = createEnrich(profile, createWikidata(ctx));
   const p = (q: URLSearchParams, k: string): string => q.get(k) ?? "";
 
   const routes: Record<string, (q: URLSearchParams) => Promise<Record<string, unknown>>> = {

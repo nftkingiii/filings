@@ -1,5 +1,6 @@
 import { HttpError } from "./core.ts";
 import type { IdentityFn } from "./identity.ts";
+import type { HeadcountFn } from "./wikidata.ts";
 
 type Body = Record<string, unknown>;
 
@@ -85,12 +86,13 @@ export function createVendor(profile: IdentityFn) {
   };
 }
 
-/** B2B_IDENTITY_ENRICHMENT_GENERAL: the company's identity from the two registers; fields no register holds stay out. */
-export function createEnrich(profile: IdentityFn) {
+/** B2B_IDENTITY_ENRICHMENT_GENERAL: identity from SEC EDGAR and GLEIF, plus the headcount Wikidata holds for the same LEI or CIK. */
+export function createEnrich(profile: IdentityFn, headcount: HeadcountFn) {
   return async function enrich(companyRaw: string): Promise<Body> {
     const p = await profile(companyRaw);
     const e = p.edgar;
     const g = p.gleif;
+    const h = await headcount({ lei: g?.lei as string | undefined, cik: e?.cik });
     const hq = e?.business_address ?? ((g?.headquarters_address as string | null | undefined) || null);
     return {
       company: (g?.legal_name as string | undefined) ?? e!.name,
@@ -114,9 +116,13 @@ export function createEnrich(profile: IdentityFn) {
       direct_parent_lei: (g?.direct_parent_lei as string | undefined) ?? null,
       ultimate_parent_name: (g?.ultimate_parent_name as string | undefined) ?? null,
       ultimate_parent_lei: (g?.ultimate_parent_lei as string | undefined) ?? null,
-      sources: [e ? "SEC EDGAR" : null, g ? "GLEIF" : null].filter(Boolean).join(" and "),
+      sources: [e ? "SEC EDGAR" : null, g ? "GLEIF" : null, h.employee_count != null ? "Wikidata" : null].filter(Boolean).join(" and "),
       gleif_note: p.gleif_note,
-      not_available: "employee_count: neither SEC EDGAR nor GLEIF publishes a headcount, so none is returned",
+      employee_count: h.employee_count,
+      employee_count_as_of: h.as_of,
+      employee_count_source: h.item ? `Wikidata ${h.item} (P1128)` : null,
+      not_available: h.employee_count == null ? `employee_count: ${h.why}` : null,
+      employee_count_note: h.employee_count != null ? h.why : null,
       source_url: e ? `https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=${e.cik}` : (g?.source_url as string),
       as_of: (g?.as_of as string | undefined) ?? new Date().toISOString().slice(0, 10),
     };

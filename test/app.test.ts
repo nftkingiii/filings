@@ -7,6 +7,7 @@ import { coreName, normName } from "../src/core.ts";
 import { normForm, splitEntity } from "../src/filings.ts";
 import { parsePeriod } from "../src/period.ts";
 import { parseJurisdiction } from "../src/registry.ts";
+import { createWikidata } from "../src/wikidata.ts";
 import { ctxFor, replayFetch, type Scenario } from "./replay.ts";
 
 const recorded: Scenario[] = JSON.parse(readFileSync(new URL("./fixtures/recorded.json", import.meta.url), "utf8"));
@@ -306,7 +307,7 @@ test("vendor: a retired GLEIF entity is not valid; ambiguous and unknown vendors
 
 // ---- B2B_IDENTITY_ENRICHMENT_GENERAL ----
 
-test("identity: Apple joins SEC and GLEIF fields and never invents a headcount", async () => {
+test("identity: Apple joins SEC, GLEIF and Wikidata fields", async () => {
   const { r } = await replay("identity Apple");
   assert.equal(r.status, 200);
   assert.equal(r.body.company, "Apple Inc.");
@@ -317,8 +318,68 @@ test("identity: Apple joins SEC and GLEIF fields and never invents a headcount",
   assert.equal(r.body.state_of_incorporation, "CA");
   assert.equal(r.body.lei, "HWUPKR0MPOU8FGXBT394");
   assert.match(String(r.body.headquarters), /CUPERTINO/);
-  assert.equal(r.body.employee_count, undefined);
-  assert.match(String(r.body.not_available), /employee_count/);
+  assert.equal(typeof r.body.employee_count, "number");
+  assert.match(String(r.body.employee_count_as_of), /^\d{4}-\d\d-\d\d$/);
+  assert.match(String(r.body.employee_count_source), /^Wikidata Q312/);
+  assert.equal(r.body.not_available, null);
+  assert.match(String(r.body.answer), /Employees: /);
+});
+
+test("identity: the newest dated, non-deprecated Wikidata headcount is used and dated", async () => {
+  const { r } = await replay("identity headcount NVDA");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.employee_count, 42000);
+  assert.equal(r.body.employee_count_as_of, "2026-01-25");
+});
+
+test("identity: no Wikidata item, or an item without P1128, leaves employee_count null with the reason", async () => {
+  const n = await replay("identity no Wikidata item");
+  assert.equal(n.r.status, 200);
+  assert.equal(n.r.body.employee_count, null);
+  assert.equal(n.r.body.employee_count_as_of, null);
+  assert.match(String(n.r.body.not_available), /no Wikidata item carries/);
+  assert.equal(n.r.body.industry != null, true);
+  const p = await replay("identity Wikidata item without P1128");
+  assert.equal(p.r.body.employee_count, null);
+  assert.match(String(p.r.body.not_available), /no employee count \(P1128\)/);
+  assert.match(String(p.r.body.answer), /No headcount is available/);
+});
+
+function wikidataApp(rows: unknown[], seen: string[]) {
+  const f = async (url: string) => {
+    if (!url.startsWith("https://query.wikidata.org/sparql")) return new Response("{}", { status: 404 });
+    seen.push(new URL(url).searchParams.get("query")!);
+    return new Response(JSON.stringify({ results: { bindings: rows } }), { status: 200 });
+  };
+  return createWikidata(ctxFor(f, Date.UTC(2026, 11, 17)));
+}
+const row = (item: string, emp?: number, pit?: string, rank = "Normal") => ({
+  item: { value: `http://www.wikidata.org/entity/${item}` },
+  ...(emp != null ? { emp: { value: String(emp) } } : {}),
+  ...(pit ? { pit: { value: `${pit}T00:00:00Z` } } : {}),
+  rank: { value: `http://wikiba.se/ontology#${rank}Rank` },
+});
+
+test("wikidata: a company with only a CIK is matched on P5531 alone, never by name", async () => {
+  const seen: string[] = [];
+  const h = await wikidataApp([row("Q1", 100, "2020-01-01"), row("Q1", 120, "2024-06-30"), row("Q1", 999, "2027-01-01"), row("Q1", 5, "2025-01-01", "Deprecated")], seen)({ cik: 1234 });
+  assert.match(seen[0]!, /wdt:P5531 "0000001234"/);
+  assert.doesNotMatch(seen[0]!, /P1278/);
+  assert.equal(h.employee_count, 120); // newest dated, not future-dated, not deprecated
+  assert.equal(h.as_of, "2024-06-30");
+});
+
+test("wikidata: LEI and CIK leading to different items, conflicting values, or no identifier give no number", async () => {
+  const two = await wikidataApp([row("Q1", 10, "2024-01-01"), row("Q2", 20, "2024-01-01")], [])({ lei: "HWUPKR0MPOU8FGXBT394", cik: 320193 });
+  assert.equal(two.employee_count, null);
+  assert.match(String(two.why), /different Wikidata items/);
+  const clash = await wikidataApp([row("Q1", 10, "2024-01-01"), row("Q1", 20, "2024-01-01")], [])({ cik: 7 });
+  assert.equal(clash.employee_count, null);
+  assert.match(String(clash.why), /conflicting/);
+  const seen: string[] = [];
+  const noId = await wikidataApp([], seen)({});
+  assert.equal(noId.employee_count, null);
+  assert.deepEqual(seen, []);
 });
 
 test("identity: a ticker resolves, and the SEC short name still finds its GLEIF record", async () => {
@@ -333,7 +394,8 @@ test("identity: a non-SEC company is answered from GLEIF alone, and a web domain
   assert.equal(g.r.status, 200);
   assert.equal(g.r.body.cik, null);
   assert.equal(g.r.body.industry, null);
-  assert.equal(g.r.body.sources, "GLEIF");
+  assert.equal(g.r.body.sources, "GLEIF and Wikidata"); // the LEI alone pins the Wikidata item
+  assert.equal(typeof g.r.body.employee_count, "number");
   const d = await replay("identity web domain refused");
   assert.equal(d.r.status, 422);
   assert.equal(d.r.body.error, "domain_not_supported");
