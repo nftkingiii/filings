@@ -11,7 +11,11 @@ description: >
   EDGAR's submissions record, with filing date, report period, accession and link; a form not yet filed returns a count of
   zero. The registry lookup returns the GLEIF LEI record: legal name, LEI, entity status (separate from LEI renewal
   status), jurisdiction, registered address, incorporation date and parents; ambiguous names are listed, never guessed.
-  Large crypto assets get market cap from CoinGecko cross-checked with Coinpaprika. No API keys.
+  Large crypto assets get market cap from CoinGecko cross-checked with Coinpaprika. Vendor verification resolves the
+  vendor to one SEC registrant and/or GLEIF entity and compares the tax id given with the identifiers those registers hold
+  (SEC employer id, GLEIF registration number, LEI): a match is valid, a different US employer id is invalid, and a number
+  no register holds is refused rather than guessed. Identity enrichment returns SIC industry, headquarters, CIK, tickers,
+  state of incorporation, LEI and parents; it publishes no headcount because neither register has one. No API keys.
 base_url: https://34-9-78-236.sslip.io/filings
 
 rate_limit_per_sec: 2
@@ -91,6 +95,42 @@ endpoints:
             intents: ["*"]
             description: "Country or jurisdiction of registration, for example US, Delaware, GB, Germany."
 
+  - path: /vendor-verify
+    external_path: /vendor-verify
+    method: GET
+    description: >
+      VENDOR_VERIFY_GENERAL. Whether a vendor is a live registered entity and whether the tax id given belongs to it,
+      from SEC EDGAR (employer id) and GLEIF (registration number, LEI, entity status). Not a VAT-register lookup: a VAT
+      number neither register holds is refused with 422 tax_id_not_verifiable instead of being called valid or invalid.
+    intents: [VENDOR_VERIFY_GENERAL]
+    params:
+      query:
+        required:
+          - name: vendor
+            type: string
+            intents: ["*"]
+            description: "Vendor legal name, ticker or CIK."
+          - name: vat_number
+            type: string
+            intents: ["*"]
+            description: "Tax identifier: US employer identification number (94-2404110), national registration number or LEI."
+
+  - path: /identity
+    external_path: /identity
+    method: GET
+    description: >
+      B2B_IDENTITY_ENRICHMENT_GENERAL. Company identity from SEC EDGAR and GLEIF: legal name, SIC industry, headquarters,
+      CIK, tickers, state of incorporation, LEI, jurisdiction, direct and ultimate parent. No employee count is returned
+      because neither source publishes one; a web domain as input is refused.
+    intents: [B2B_IDENTITY_ENRICHMENT_GENERAL]
+    params:
+      query:
+        required:
+          - name: company
+            type: string
+            intents: ["*"]
+            description: "Company name, ticker or CIK."
+
 input_schema:
   type: object
   properties:
@@ -112,6 +152,12 @@ input_schema:
     jurisdiction:
       type: string
       description: Country or state of registration.
+    vendor:
+      type: string
+      description: Vendor legal name, ticker or CIK.
+    vat_number:
+      type: string
+      description: Tax identifier (US EIN, registration number or LEI).
 
 semantics:
   signal_mapping:
@@ -122,6 +168,8 @@ semantics:
     - FINANCIAL_DATA_GENERAL
     - REGULATORY_FILING_MONITOR_GENERAL
     - CORPORATE_REGISTRY_LOOKUP_GENERAL
+    - VENDOR_VERIFY_GENERAL
+    - B2B_IDENTITY_ENRICHMENT_GENERAL
 
 intent_mapping:
   FINANCIAL_DATA_GENERAL:
@@ -156,3 +204,23 @@ intent_mapping:
       jurisdiction: { path: jurisdiction }
       registered_address: { path: registered_address }
       incorporated: { path: incorporated }
+  VENDOR_VERIFY_GENERAL:
+    endpoint: /vendor-verify
+    input:
+      vendor: { from: vendor }
+      vat_number: { from: vat_number }
+    output:
+      vendor: { path: vendor }
+      vat_number: { path: vat_number }
+      valid: { path: valid }
+      registered_name: { path: registered_name }
+      registered_address: { path: registered_address }
+  B2B_IDENTITY_ENRICHMENT_GENERAL:
+    endpoint: /identity
+    input:
+      company: { from: company }
+    output:
+      company: { path: company }
+      domain: { path: domain }
+      industry: { path: industry }
+      headquarters: { path: headquarters }

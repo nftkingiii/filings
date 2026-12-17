@@ -7,6 +7,8 @@ A Telegraph miner that answers company questions from SEC EDGAR and GLEIF, and r
 | `FINANCIAL_DATA_GENERAL` | `GET /financials?asset=` | EDGAR XBRL companyfacts + `company_tickers.json`, Yahoo Finance chart quote; major crypto: CoinGecko cross-checked with Coinpaprika |
 | `REGULATORY_FILING_MONITOR_GENERAL` | `GET /filings?entity=&period=[&form=]` | EDGAR submissions API |
 | `CORPORATE_REGISTRY_LOOKUP_GENERAL` | `GET /registry?company=&jurisdiction=` | GLEIF LEI records and parent relationships |
+| `VENDOR_VERIFY_GENERAL` | `GET /vendor-verify?vendor=&vat_number=` | EDGAR submissions (EIN) + GLEIF (registration number, LEI, entity status) |
+| `B2B_IDENTITY_ENRICHMENT_GENERAL` | `GET /identity?company=` | EDGAR submissions (SIC, state of incorporation, business address, tickers) + GLEIF (LEI, jurisdiction, parents) |
 
 `GET /health`, and the registration YAML at `GET /filings.yaml` (`filings.yaml`, `signal_mapping` label `answer`, confidence `confidence`, reason `reason`). Every 200 reply carries `answer`, `confidence` and `reason`. Refusals are `{ "error": code, ... }` with 4xx/5xx.
 
@@ -15,6 +17,8 @@ A Telegraph miner that answers company questions from SEC EDGAR and GLEIF, and r
 - **financials**: `asset`, `market_cap_usd` (scored), `volume_24h_usd`, `metrics` (revenue, net income, diluted EPS, fiscal year/period, form, accession, shares, price, as text), `as_of`. Also flat: `revenue_usd`, `net_income_usd`, `eps_diluted`, `shares_outstanding`, `shares_as_of`, `fiscal_year`, `fiscal_period`, `period_end`, `form`, `filed`, `accession_number`, `filing_url`, `cik`, `ticker`.
 - **filings**: `entity`, `filing_count` (scored), `filings` and `urls` (lists, newest first, same order). Also `filed`, `latest_filing_date`, `latest_report_period`, `latest_accession`, `latest_url`, `previous_*` (last matching filing before the window), `amendments_count`.
 - **registry**: `legal_name`, `registration_id` (the LEI), `active` (scored boolean), `jurisdiction`, `registered_address`, `incorporated`. Also `entity_status`, `lei_status`, `dissolution_*`, `successor_*`, `direct_parent_*`, `ultimate_parent_*`, `national_registration_id`.
+- **vendor-verify**: `vendor`, `vat_number`, `valid` (scored boolean), `registered_name`, `registered_address`. Also `tax_id_checked`, `tax_id_matched_on`, `invalid_because`, `registered_with`, `lei`, `entity_status`, `lei_status`, `jurisdiction`, `cik`, `tickers`.
+- **identity**: `company`, `domain` (only the website a filer declared to the SEC, usually null), `industry` (SIC description), `headquarters`. Also `sic`, `cik`, `tickers`, `exchanges`, `state_of_incorporation`, `entity_type`, `ein`, `lei`, `legal_name`, `active`, `jurisdiction`, `registered_address`, `incorporated`, `direct_parent_*`, `ultimate_parent_*`. There is no `employee_count`: the schema scores it, but neither EDGAR nor GLEIF publishes a headcount, so it is left out and named in `not_available` rather than estimated.
 
 ## Behaviour and limits
 
@@ -22,13 +26,16 @@ A Telegraph miner that answers company questions from SEC EDGAR and GLEIF, and r
 - **Fundamentals**: latest full fiscal year (340-380 day period) from an annual filing (10-K, 20-F, 40-F), taking the filing that first reported it. Market cap = shares outstanding x latest quote. Shares are the cover-page figure or the balance-sheet figure, whichever is newer, and must be dated within 400 days; otherwise `422 no_current_shares_outstanding` (Berkshire is refused this way: its tagged series stops in 2011). Multi-class issuers are only answered when every class is priced within 5%. The quote is a free public feed, so market cap is only as fresh as it.
 - **Filing monitor**: counts by filing date, exact form match (`10-K` does not count `10-K/A`; amendments are reported separately). The form can be in `entity` ("Tesla 8-K") or `form`. Periods: `last 12 months`, `2025`, `Q3 2025`, `2025-06`, `2025-01-01 to 2025-06-30`, `since 2024-01-01`, `latest`; anything else is `400 unknown_period`. A form not filed gives `filing_count: 0`, not an error. At most 100 filings are listed.
 - **Registry**: matches the exact legal name (ignoring legal-form words), a registration number or a LEI; a name that matches several entities is `409 ambiguous_company` with candidates, names that only resemble the query are `404 no_exact_match` with the closest ones listed, and a jurisdiction that differs from the record is `409 jurisdiction_mismatch`. `active` is the entity status; whether the LEI renewal is current (`ISSUED`, `LAPSED`, `RETIRED`) is reported separately in `lei_status`, so an active company with a lapsed LEI is `active: true, lei_status: LAPSED`. No parent is reported when GLEIF has none.
+- **Vendor verification**: the vendor (name, ticker or CIK) must resolve to one SEC registrant and/or one GLEIF entity, otherwise the same refusals as above. `valid` is true when the entity is active in GLEIF (an SEC-only registrant counts as registered) and any tax id given equals the SEC employer id (`94-2404110` and `942404110` both match), the GLEIF national registration number or the LEI. A 9-digit employer id that differs from the SEC's is `valid: false`. A number that is neither (an EU VAT number, say) is `422 tax_id_not_verifiable`: no VAT register (VIES) is consulted, so it is neither confirmed nor rejected. With no tax id only the registration is checked (`tax_id_checked: false`). It says nothing about sanctions or solvency.
+- **Identity enrichment**: SEC registrants get SIC industry, business address and tickers from EDGAR, joined to the GLEIF record found by the SEC name (a record is attached only if its name matches the registrant). A company that is not an SEC registrant is answered from GLEIF alone (`industry` null). A web domain as input is `422 domain_not_supported`.
+- **Not served**: `STOCK_PRICE_US_EQUITY`. The only keyless live quote source that answers is Yahoo's unofficial chart endpoint (already used for market cap, and returning 429 to other miners); Cboe's delayed-quote feed sits behind a Cloudflare challenge, Stooq no longer serves CSV and Nasdaq's quote API is unofficial. With no second independent source to cross-check, a price would be a single-source guess against a scorer that allows 1%, so it is skipped.
 - **Rate**: EDGAR allows 10 requests/second and requires a declared User-Agent (`Filings-miner/0.1 (public EDGAR data reader)`, no contact details). Directories and documents are cached for 12 hours / 30 minutes. The miner rate-limits clients to 240 requests a minute (`FILINGS_LIMIT_PER_MINUTE`).
 
 ## Run
 
 ```powershell
 npm install
-npm test            # 27 tests, offline, replay recorded live responses
+npm test            # 35 tests, offline, replay recorded live responses
 npm run typecheck
 $env:PORT=8093; npm start
 npm run live        # hits the real APIs; add -- --record to refresh test/fixtures/recorded.json
@@ -53,5 +60,12 @@ npm run live        # hits the real APIs; add -- --record to refresh test/fixtur
 | registry `APPLE QUEST, INC.` US-MI | 200, `active: true`, `lei_status: LAPSED` |
 | registry `TESCO TREASURY SERVICES PLC` | 200, `active: false`, `lei_status: RETIRED` |
 | registry unknown company / wrong jurisdiction | 404 `company_not_found` / 409 `jurisdiction_mismatch` |
+| vendor Apple Inc. with EIN `94-2404110` / a wrong EIN / LEI as id | 200 `valid: true` / 200 `valid: false` / 200 `valid: true` |
+| vendor Apple Inc. with EU VAT `IE9700053D` | 422 `tax_id_not_verifiable` |
+| vendor `TESCO TREASURY SERVICES PLC` | 200 `valid: false` (GLEIF entity inactive) |
+| vendor `Goldman Sachs` / unknown name | 409 `ambiguous_company` / 404 `company_not_found` |
+| identity `Apple Inc.`, `MSFT`, `NVDA` | 200 with SIC industry, headquarters, CIK, LEI |
+| identity `Tesco PLC` (not an SEC registrant) | 200 from GLEIF only |
+| identity `apple.com` / unknown name | 422 `domain_not_supported` / 404 `company_not_found` |
 
 Not verified live: a GLEIF entity with a parent (none of the tried entities had one) and a genuinely duplicated GLEIF legal name (none found); the duplicate case is covered by a unit test with a synthetic GLEIF response, and EDGAR-side ambiguity (Goldman Sachs) is covered with a recorded live response.

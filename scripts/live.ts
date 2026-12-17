@@ -1,7 +1,7 @@
 // Runs scenarios against the REAL EDGAR / GLEIF / quote / crypto APIs and prints what came back.
 //   npm run live                 print results
 //   npm run live -- --record     also write test/fixtures/recorded.json (trimmed copies of the live responses)
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createApp, defaultCtx } from "../src/app.ts";
 import { recordingFetch, type Entry, type Scenario } from "../test/replay.ts";
 
@@ -30,6 +30,19 @@ const SCENARIOS: { name: string; path: string; query: Record<string, string> }[]
   { name: "registry retired entity", path: "/registry", query: { company: "TESCO TREASURY SERVICES PLC", jurisdiction: "GB" } },
   { name: "registry unknown company", path: "/registry", query: { company: "Quuxbarbaz Holdings Intergalactic", jurisdiction: "US" } },
   { name: "registry wrong jurisdiction", path: "/registry", query: { company: "HWUPKR0MPOU8FGXBT394", jurisdiction: "DE" } },
+  { name: "vendor Apple EIN matches", path: "/vendor-verify", query: { vendor: "Apple Inc.", vat_number: "94-2404110" } },
+  { name: "vendor Apple wrong EIN", path: "/vendor-verify", query: { vendor: "Apple Inc.", vat_number: "12-3456789" } },
+  { name: "vendor Apple no tax id", path: "/vendor-verify", query: { vendor: "AAPL", vat_number: "" } },
+  { name: "vendor Apple LEI as id", path: "/vendor-verify", query: { vendor: "Apple", vat_number: "HWUPKR0MPOU8FGXBT394" } },
+  { name: "vendor EU VAT not verifiable", path: "/vendor-verify", query: { vendor: "Apple Inc.", vat_number: "IE9700053D" } },
+  { name: "vendor retired entity", path: "/vendor-verify", query: { vendor: "TESCO TREASURY SERVICES PLC", vat_number: "" } },
+  { name: "vendor ambiguous Goldman Sachs", path: "/vendor-verify", query: { vendor: "Goldman Sachs", vat_number: "13-4019460" } },
+  { name: "vendor unknown", path: "/vendor-verify", query: { vendor: "Quuxbarbaz Holdings Intergalactic", vat_number: "123456789" } },
+  { name: "identity Apple", path: "/identity", query: { company: "Apple Inc." } },
+  { name: "identity ticker MSFT", path: "/identity", query: { company: "MSFT" } },
+  { name: "identity not an SEC registrant (GLEIF only)", path: "/identity", query: { company: "Tesco PLC" } },
+  { name: "identity web domain refused", path: "/identity", query: { company: "apple.com" } },
+  { name: "identity unknown", path: "/identity", query: { company: "Quuxbarbaz Holdings Intergalactic" } },
 ];
 
 const KEEP_NAMES = /apple|alphabet|microsoft|berkshire|tesla|quux|goldman/i;
@@ -69,7 +82,8 @@ function trim(url: string, body: string): string {
         for (const k of Object.keys(r)) r[k] = idx.map((i: number) => r[k][i]);
       }
       if (j.filings) j.filings.files = j.filings.files ?? [];
-      return JSON.stringify({ name: j.name, cik: j.cik, tickers: j.tickers, filings: j.filings });
+      const { filings: _drop, ...profile } = j; // keep the identity fields (ein, sic, addresses) the vendor and identity routes read
+      return JSON.stringify({ ...profile, filings: j.filings });
     }
     return body;
   } catch {
@@ -79,8 +93,12 @@ function trim(url: string, body: string): string {
 
 async function main() {
   const record = process.argv.includes("--record");
+  // --only <prefix> runs just the scenarios whose name starts with it and merges them into the recorded file
+  const onlyAt = process.argv.indexOf("--only");
+  const only = onlyAt > 0 ? process.argv[onlyAt + 1]! : null;
   const out: Scenario[] = [];
   for (const s of SCENARIOS) {
+    if (only && !s.name.startsWith(only)) continue;
     const entries: Record<string, Entry> = {};
     const now = Date.now();
     const ctx = { ...defaultCtx(), fetch: recordingFetch(defaultCtx().fetch, entries), now: () => now };
@@ -95,8 +113,10 @@ async function main() {
     await new Promise((res) => setTimeout(res, 400)); // stay well under SEC's 10 requests/second
   }
   if (record) {
-    writeFileSync(new URL("../test/fixtures/recorded.json", import.meta.url), JSON.stringify(out));
-    console.log(`wrote ${out.length} scenarios`);
+    const file = new URL("../test/fixtures/recorded.json", import.meta.url);
+    const merged: Scenario[] = only ? (JSON.parse(readFileSync(file, "utf8")) as Scenario[]).filter((x) => !out.some((o) => o.name === x.name)) : [];
+    writeFileSync(file, JSON.stringify([...merged, ...out]));
+    console.log(`wrote ${out.length} scenarios (${merged.length + out.length} in file)`);
   }
 }
 await main();

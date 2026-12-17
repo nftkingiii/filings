@@ -63,6 +63,34 @@ export function explain(path: string, b: Body): { answer: string; confidence: nu
         reason: `GLEIF golden-copy record matched on ${b.matched_by}; active reflects the entity status in the registry, which is separate from whether the LEI renewal is current (${b.lei_status}). No other entity shares the matched name in that jurisdiction.`,
       };
     }
+    case "/vendor-verify": {
+      const where = String(b.registered_with);
+      const id = b.tax_id_checked
+        ? b.tax_id_matched_on
+          ? ` The tax id ${b.vat_number} matches the ${b.tax_id_matched_on}.`
+          : ` The tax id ${b.vat_number} does not match the registrant's.`
+        : " No tax id was given, so only the registration was checked.";
+      return {
+        answer: `${b.valid ? "Valid" : "Not valid"}: ${b.registered_name} is registered with ${where}${b.jurisdiction ? ` (${b.jurisdiction})` : ""}${b.registered_address ? ` at ${b.registered_address}` : ""}.${id}${b.invalid_because ? ` Reason: ${b.invalid_because}.` : ""}`,
+        confidence: b.tax_id_checked && b.tax_id_matched_on ? 0.96 : b.tax_id_checked ? 0.9 : 0.8,
+        reason: `The vendor resolved to one entity in ${where}; validity is the GLEIF entity status plus a comparison of the given tax id with the identifiers those registers hold (SEC EIN, GLEIF registration number, LEI). It is not a VAT-register lookup, a sanctions check or a solvency check.`,
+      };
+    }
+    case "/identity": {
+      const bits = [
+        b.industry ? `industry ${b.industry} (SIC ${b.sic})` : null,
+        b.headquarters ? `headquarters ${b.headquarters}` : null,
+        b.state_of_incorporation ? `incorporated in ${b.state_of_incorporation}` : null,
+        b.tickers ? `ticker ${b.tickers}` : null,
+        b.cik != null ? `CIK ${b.cik}` : null,
+        b.lei ? `LEI ${b.lei}` : null,
+      ].filter(Boolean);
+      return {
+        answer: `${b.company}: ${bits.join("; ")}.${b.ultimate_parent_name ? ` Ultimate parent ${b.ultimate_parent_name}.` : ""} No headcount is published by these sources.`,
+        confidence: b.cik != null && b.lei ? 0.93 : 0.8,
+        reason: `Identity read from ${b.sources}; an entity is used only when its name pins to one registrant, and fields neither register holds (employee count, web domain unless the filer declared one) are left out rather than estimated.`,
+      };
+    }
     default:
       return { answer: "Answered.", confidence: 0.9, reason: "Read from public sources." };
   }

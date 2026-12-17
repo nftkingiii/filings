@@ -29,6 +29,7 @@ const US_STATES: Record<string, string> = {
   "south carolina": "SC", "south dakota": "SD", tennessee: "TN", texas: "TX", utah: "UT", vermont: "VT", virginia: "VA",
   washington: "WA", "west virginia": "WV", wisconsin: "WI", wyoming: "WY", "district of columbia": "DC",
 };
+export const US_STATE_CODES = new Set(Object.values(US_STATES));
 const CA_PROVINCES: Record<string, string> = {
   ontario: "ON", quebec: "QC", "british columbia": "BC", alberta: "AB", manitoba: "MB", saskatchewan: "SK", "nova scotia": "NS",
   "new brunswick": "NB", "newfoundland and labrador": "NL", "prince edward island": "PE",

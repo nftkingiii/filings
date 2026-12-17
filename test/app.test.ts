@@ -251,6 +251,96 @@ test("jurisdiction and name helpers", () => {
   assert.equal(coreName("TESCO PLC"), coreName("Tesco Public Limited Company"));
 });
 
+// ---- VENDOR_VERIFY_GENERAL ----
+
+test("vendor: the SEC employer id of the registrant makes the vendor valid, with flat scored fields", async () => {
+  const { r } = await replay("vendor Apple EIN matches");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.valid, true);
+  assert.equal(r.body.registered_name, "Apple Inc.");
+  assert.match(String(r.body.registered_address), /Glendale/);
+  assert.equal(r.body.tax_id_checked, true);
+  assert.match(String(r.body.tax_id_matched_on), /EIN/);
+  assert.equal(r.body.vendor, "Apple Inc.");
+  assert.equal(r.body.vat_number, "94-2404110");
+  for (const k of ["vendor", "vat_number", "valid", "registered_name", "registered_address"]) assert.notEqual(typeof r.body[k], "object", k);
+});
+
+test("vendor: a US employer id that differs from the registrant's is valid false, not a refusal", async () => {
+  const { r } = await replay("vendor Apple wrong EIN");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.valid, false);
+  assert.match(String(r.body.invalid_because), /differs/);
+  assert.match(String(r.body.answer), /^Not valid/);
+});
+
+test("vendor: no tax id checks the registration only; a LEI is accepted as the identifier", async () => {
+  const n = await replay("vendor Apple no tax id");
+  assert.equal(n.r.body.valid, true);
+  assert.equal(n.r.body.tax_id_checked, false);
+  const l = await replay("vendor Apple LEI as id");
+  assert.equal(l.r.body.valid, true);
+  assert.equal(l.r.body.tax_id_matched_on, "LEI");
+});
+
+test("vendor: a VAT number no consulted register holds is refused, never called valid or invalid", async () => {
+  const { r } = await replay("vendor EU VAT not verifiable");
+  assert.equal(r.status, 422);
+  assert.equal(r.body.error, "tax_id_not_verifiable");
+  assert.equal(r.body.valid, undefined);
+});
+
+test("vendor: a retired GLEIF entity is not valid; ambiguous and unknown vendors are refused", async () => {
+  const t = await replay("vendor retired entity");
+  assert.equal(t.r.status, 200);
+  assert.equal(t.r.body.valid, false);
+  assert.equal(t.r.body.entity_status, "INACTIVE");
+  const a = await replay("vendor ambiguous Goldman Sachs");
+  assert.equal(a.r.status, 409);
+  assert.equal(a.r.body.error, "ambiguous_company");
+  assert.equal(a.r.body.valid, undefined);
+  const u = await replay("vendor unknown");
+  assert.equal(u.r.status, 404);
+  assert.equal(u.r.body.error, "company_not_found");
+});
+
+// ---- B2B_IDENTITY_ENRICHMENT_GENERAL ----
+
+test("identity: Apple joins SEC and GLEIF fields and never invents a headcount", async () => {
+  const { r } = await replay("identity Apple");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.company, "Apple Inc.");
+  assert.equal(r.body.industry, "Electronic Computers");
+  assert.equal(r.body.sic, "3571");
+  assert.equal(r.body.cik, 320193);
+  assert.equal(r.body.tickers, "AAPL");
+  assert.equal(r.body.state_of_incorporation, "CA");
+  assert.equal(r.body.lei, "HWUPKR0MPOU8FGXBT394");
+  assert.match(String(r.body.headquarters), /CUPERTINO/);
+  assert.equal(r.body.employee_count, undefined);
+  assert.match(String(r.body.not_available), /employee_count/);
+});
+
+test("identity: a ticker resolves, and the SEC short name still finds its GLEIF record", async () => {
+  const { r } = await replay("identity ticker MSFT");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.cik, 789019);
+  assert.equal(r.body.lei, "INR2EJN1ERAN0W5ZP974");
+});
+
+test("identity: a non-SEC company is answered from GLEIF alone, and a web domain or unknown name is refused", async () => {
+  const g = await replay("identity not an SEC registrant (GLEIF only)");
+  assert.equal(g.r.status, 200);
+  assert.equal(g.r.body.cik, null);
+  assert.equal(g.r.body.industry, null);
+  assert.equal(g.r.body.sources, "GLEIF");
+  const d = await replay("identity web domain refused");
+  assert.equal(d.r.status, 422);
+  assert.equal(d.r.body.error, "domain_not_supported");
+  const u = await replay("identity unknown");
+  assert.equal(u.r.status, 404);
+});
+
 // ---- plumbing ----
 
 test("unknown route, oversized parameter and missing input are handled", async () => {
@@ -259,6 +349,8 @@ test("unknown route, oversized parameter and missing input are handled", async (
   assert.equal((await app("/financials", new URLSearchParams({ asset: "x".repeat(300) }))).status, 400);
   assert.equal((await app("/financials", new URLSearchParams())).body.error, "missing_asset");
   assert.equal((await app("/registry", new URLSearchParams())).body.error, "missing_company");
+  assert.equal((await app("/vendor-verify", new URLSearchParams({ vat_number: "1" }))).body.error, "missing_vendor");
+  assert.equal((await app("/identity", new URLSearchParams())).body.error, "missing_company");
 });
 
 test("filings.yaml: intents, endpoints and mapped output paths match what the service returns", async () => {
@@ -269,6 +361,8 @@ test("filings.yaml: intents, endpoints and mapped output paths match what the se
     FINANCIAL_DATA_GENERAL: "financials AAPL",
     REGULATORY_FILING_MONITOR_GENERAL: "filings Apple 10-K 12 months",
     CORPORATE_REGISTRY_LOOKUP_GENERAL: "registry Apple Inc US",
+    VENDOR_VERIFY_GENERAL: "vendor Apple EIN matches",
+    B2B_IDENTITY_ENRICHMENT_GENERAL: "identity Apple",
   };
   for (const [intent, m] of Object.entries<any>(y.intent_mapping)) {
     const ep = y.endpoints.find((e: any) => e.path === m.endpoint);
