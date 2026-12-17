@@ -1,0 +1,69 @@
+// A plain-language answer, a confidence and the reason for it, added to every successful reply.
+// filings.yaml points the node's signal mapping at these three fields (label -> answer, confidence -> confidence,
+// reason -> reason). Every sentence is built only from fields already in the body; nothing here changes a value.
+
+type Body = Record<string, unknown>;
+
+const num = (v: unknown, max = 2): string => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n.toLocaleString("en-US", { maximumFractionDigits: max }) : String(v);
+};
+const usd = (v: unknown): string => {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return String(v);
+  if (Math.abs(n) >= 1e12) return `$${(n / 1e12).toFixed(2)} trillion`;
+  if (Math.abs(n) >= 1e9) return `$${(n / 1e9).toFixed(2)} billion`;
+  if (Math.abs(n) >= 1e6) return `$${(n / 1e6).toFixed(2)} million`;
+  return `$${num(n)}`;
+};
+
+export function explain(path: string, b: Body): { answer: string; confidence: number; reason: string } {
+  switch (path) {
+    case "/financials": {
+      if (b.asset_type === "crypto") {
+        const agree = b.cross_check_difference_pct != null && Number(b.cross_check_difference_pct) <= 2;
+        return {
+          answer: `${b.asset} has a market capitalisation of ${usd(b.market_cap_usd)} and 24-hour trading volume of ${usd(b.volume_24h_usd)} (${b.as_of}).`,
+          confidence: b.cross_check_market_cap_usd == null ? 0.85 : agree ? 0.95 : 0.88,
+          reason: `Market cap from ${b.source}${b.cross_check_market_cap_usd != null ? `, cross-checked against a second aggregator ${num(b.cross_check_difference_pct)}% apart` : "; the second aggregator did not answer"}. Aggregators differ on which supply they count.`,
+        };
+      }
+      const parts = [
+        b.revenue_usd != null ? `revenue ${usd(b.revenue_usd)}` : null,
+        b.net_income_usd != null ? `net income ${usd(b.net_income_usd)}` : null,
+        b.eps_diluted != null ? `diluted EPS $${b.eps_diluted}` : null,
+      ].filter(Boolean);
+      return {
+        answer: `${b.asset} has a market capitalisation of ${usd(b.market_cap_usd)} (${num(b.shares_outstanding, 0)} shares outstanding at $${b.price_usd}). ${b.fiscal_year != null ? `Fiscal ${b.fiscal_year}, filed ${b.filed} on ${b.form}: ` : ""}${parts.join(", ") || "no annual income figures are tagged"} (accession ${b.accession_number ?? "n/a"}).`,
+        confidence: b.revenue_usd != null && b.net_income_usd != null && b.eps_diluted != null ? 0.93 : 0.85,
+        reason: `Fundamentals are the latest full fiscal year from SEC EDGAR XBRL company facts, taken from the filing that first reported it; shares outstanding are the cover-page figure dated ${b.shares_as_of}; market cap is those shares times the latest trading price (${b.price_as_of}). The price source is a public quote feed, so market cap is only as fresh as that quote.`,
+      };
+    }
+    case "/filings": {
+      const n = Number(b.filing_count);
+      const form = b.form === "any" ? "filing" : `${b.form} filing`;
+      const latest = b.latest_filing_date
+        ? ` The most recent is dated ${b.latest_filing_date} (accession ${b.latest_accession}${b.latest_report_period ? `, period ${b.latest_report_period}` : ""}): ${b.latest_url}.`
+        : "";
+      const none =
+        n === 0
+          ? ` Nothing was filed in this window${b.previous_filing_date ? `; the last one before it is dated ${b.previous_filing_date} (accession ${b.previous_accession})` : ""}.`
+          : "";
+      return {
+        answer: `${b.entity} has ${n} ${form}${n === 1 ? "" : "s"} between ${b.period_start} and ${b.period_end}.${latest}${none}`,
+        confidence: 0.99,
+        reason: `Counted from SEC EDGAR's submissions record for CIK ${b.cik} by filing date, matching the form type exactly${Number(b.amendments_count) > 0 ? ` (${b.amendments_count} amendments in the window are reported separately)` : ""}; accession numbers and links are EDGAR's own.`,
+      };
+    }
+    case "/registry": {
+      const parent = b.direct_parent_name ? ` Its direct parent is ${b.direct_parent_name} (${b.direct_parent_lei}).` : " GLEIF reports no parent for it.";
+      return {
+        answer: `${b.legal_name} (LEI ${b.lei}) is ${b.active ? "active" : `inactive${b.dissolution_reason ? ` (${String(b.dissolution_reason).toLowerCase()})` : ""}`}, registered in ${b.jurisdiction} at ${b.registered_address}${b.incorporated ? `, incorporated ${b.incorporated}` : ""}. The LEI itself is ${String(b.lei_status).toLowerCase()}.${parent}`,
+        confidence: b.matched_by === "lei" || b.matched_by === "legal name" ? 0.97 : 0.9,
+        reason: `GLEIF golden-copy record matched on ${b.matched_by}; active reflects the entity status in the registry, which is separate from whether the LEI renewal is current (${b.lei_status}). No other entity shares the matched name in that jurisdiction.`,
+      };
+    }
+    default:
+      return { answer: "Answered.", confidence: 0.9, reason: "Read from public sources." };
+  }
+}

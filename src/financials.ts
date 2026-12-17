@@ -1,0 +1,245 @@
+import { day, fetchJson, HttpError, iso, type Ctx } from "./core.ts";
+import { archiveUrl, type Edgar } from "./edgar.ts";
+
+interface Fact {
+  start?: string;
+  end: string;
+  val: number;
+  accn: string;
+  fy: number | null;
+  fp: string | null;
+  form: string;
+  filed: string;
+}
+
+export interface Picked extends Fact {
+  tag: string;
+}
+
+const ANNUAL_FORMS = new Set(["10-K", "10-K/A", "20-F", "20-F/A", "40-F", "40-F/A", "10-KT"]);
+const REVENUE_TAGS = [
+  "Revenues",
+  "RevenueFromContractWithCustomerExcludingAssessedTax",
+  "RevenueFromContractWithCustomerIncludingAssessedTax",
+  "SalesRevenueNet",
+  "RevenuesNetOfInterestExpense",
+];
+const DAY_MS = 86_400_000;
+
+/** The most recent full fiscal year reported in an annual filing, across the candidate tags. */
+export function latestAnnual(facts: any, tags: string[], unit: string): Picked | null {
+  let best: Picked | null = null;
+  for (const tag of tags) {
+    const rows: Fact[] = facts?.facts?.["us-gaap"]?.[tag]?.units?.[unit] ?? [];
+    for (const r of rows) {
+      if (!ANNUAL_FORMS.has(r.form) || !r.start) continue;
+      const days = (Date.parse(r.end) - Date.parse(r.start)) / DAY_MS;
+      if (days < 340 || days > 380) continue;
+      // the same year reappears as a comparative in later 10-Ks (with their fy); the first filing that reported it wins
+      if (!best || r.end > best.end || (r.end === best.end && r.filed < best.filed)) best = { ...r, tag };
+    }
+  }
+  return best;
+}
+
+/**
+ * Shares outstanding: the newest of the cover-page figure (dei) and the balance-sheet figure (us-gaap), never older than
+ * 400 days. Several cover-page values on one date are share classes and are summed.
+ */
+export function sharesOutstanding(facts: any, nowMs: number): { shares: number; as_of: string; accn: string; classes: number; source: string } | null {
+  const cands: { shares: number; as_of: string; accn: string; classes: number; source: string; filed: string }[] = [];
+  const cover: Fact[] = facts?.facts?.dei?.EntityCommonStockSharesOutstanding?.units?.shares ?? [];
+  if (cover.length) {
+    const latest = cover.reduce((a, b) => (b.end > a.end || (b.end === a.end && b.filed > a.filed) ? b : a));
+    const same = cover.filter((r) => r.accn === latest.accn && r.end === latest.end);
+    const values = [...new Set(same.map((r) => r.val))];
+    const all = same.length > values.length ? same.map((r) => r.val) : values;
+    cands.push({ shares: all.reduce((x, v) => x + v, 0), as_of: latest.end, accn: latest.accn, classes: all.length, source: "cover page", filed: latest.filed });
+  }
+  const bs: Fact[] = facts?.facts?.["us-gaap"]?.CommonStockSharesOutstanding?.units?.shares ?? [];
+  if (bs.length) {
+    const latest = bs.reduce((a, b) => (b.end > a.end || (b.end === a.end && b.filed > a.filed) ? b : a));
+    cands.push({ shares: latest.val, as_of: latest.end, accn: latest.accn, classes: 1, source: "balance sheet", filed: latest.filed });
+  }
+  const fresh = cands.filter((c) => nowMs - Date.parse(c.as_of) <= 400 * DAY_MS && c.shares > 0);
+  if (!fresh.length) return null;
+  const best = fresh.reduce((a, b) => (b.as_of > a.as_of ? b : a));
+  const { filed: _f, ...rest } = best;
+  return rest;
+}
+
+interface Quote {
+  price: number;
+  time: number;
+  volume: number | null;
+  currency: string;
+}
+
+const yahooUrl = (t: string) => `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(t)}?range=1d&interval=1d`;
+
+async function quote(ctx: Ctx, ticker: string): Promise<Quote | null> {
+  const { status, json } = await fetchJson(ctx, yahooUrl(ticker), { headers: { "user-agent": "Mozilla/5.0", accept: "application/json" } });
+  const meta = json?.chart?.result?.[0]?.meta;
+  if (status !== 200 || !meta || typeof meta.regularMarketPrice !== "number") return null;
+  return {
+    price: meta.regularMarketPrice,
+    time: Number(meta.regularMarketTime) * 1000,
+    volume: typeof meta.regularMarketVolume === "number" ? meta.regularMarketVolume : null,
+    currency: String(meta.currency ?? ""),
+  };
+}
+
+// ---- crypto: a fixed table of large assets so a symbol is never matched to the wrong coin ----
+interface Coin {
+  symbol: string;
+  names: string[];
+  gecko: string;
+  paprika: string;
+}
+export const COINS: Coin[] = [
+  { symbol: "BTC", names: ["bitcoin"], gecko: "bitcoin", paprika: "btc-bitcoin" },
+  { symbol: "ETH", names: ["ethereum", "ether"], gecko: "ethereum", paprika: "eth-ethereum" },
+  { symbol: "USDT", names: ["tether"], gecko: "tether", paprika: "usdt-tether" },
+  { symbol: "XRP", names: ["ripple", "xrp"], gecko: "ripple", paprika: "xrp-xrp" },
+  { symbol: "BNB", names: ["bnb", "binance coin"], gecko: "binancecoin", paprika: "bnb-binance-coin" },
+  { symbol: "SOL", names: ["solana"], gecko: "solana", paprika: "sol-solana" },
+  { symbol: "USDC", names: ["usd coin"], gecko: "usd-coin", paprika: "usdc-usd-coin" },
+  { symbol: "DOGE", names: ["dogecoin"], gecko: "dogecoin", paprika: "doge-dogecoin" },
+  { symbol: "ADA", names: ["cardano"], gecko: "cardano", paprika: "ada-cardano" },
+  { symbol: "TRX", names: ["tron"], gecko: "tron", paprika: "trx-tron" },
+  { symbol: "LINK", names: ["chainlink"], gecko: "chainlink", paprika: "link-chainlink" },
+  { symbol: "AVAX", names: ["avalanche"], gecko: "avalanche-2", paprika: "avax-avalanche" },
+  { symbol: "DOT", names: ["polkadot"], gecko: "polkadot", paprika: "dot-polkadot" },
+  { symbol: "LTC", names: ["litecoin"], gecko: "litecoin", paprika: "ltc-litecoin" },
+  { symbol: "BCH", names: ["bitcoin cash"], gecko: "bitcoin-cash", paprika: "bch-bitcoin-cash" },
+  { symbol: "XLM", names: ["stellar", "stellar lumens"], gecko: "stellar", paprika: "xlm-stellar" },
+  { symbol: "DAI", names: ["dai"], gecko: "dai", paprika: "dai-dai" },
+  { symbol: "UNI", names: ["uniswap"], gecko: "uniswap", paprika: "uni-uniswap" },
+];
+
+const EQUITY_WORDS = /\b(stock|shares?|inc|corp|corporation|company|equity|nyse|nasdaq)\b/i;
+
+export function findCoin(raw: string): Coin | null {
+  const s = raw.toLowerCase().replace(/\b(token|coin|crypto|cryptocurrency|price|market cap|usd)\b/g, " ").replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+  if (!s || EQUITY_WORDS.test(raw)) return null;
+  const byName = COINS.find((c) => c.names.includes(s));
+  if (byName) return byName;
+  const bySymbol = COINS.find((c) => c.symbol.toLowerCase() === s);
+  return bySymbol ?? null;
+}
+
+async function cryptoFinancials(ctx: Ctx, coin: Coin, input: string): Promise<Record<string, unknown>> {
+  const [g, p] = await Promise.all([
+    fetchJson(ctx, `https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=${coin.gecko}`, { headers: { accept: "application/json" } }).catch(() => null),
+    fetchJson(ctx, `https://api.coinpaprika.com/v1/tickers/${coin.paprika}?quotes=USD`).catch(() => null),
+  ]);
+  const gRow = g?.status === 200 && Array.isArray(g.json) ? g.json[0] : null;
+  const gecko = gRow && typeof gRow.market_cap === "number" && gRow.market_cap > 0 ? gRow : null;
+  const pq = p?.status === 200 ? p.json?.quotes?.USD : null;
+  const paprika = pq && typeof pq.market_cap === "number" && pq.market_cap > 0 ? { ...pq, last_updated: p!.json.last_updated } : null;
+  if (!gecko && !paprika) throw new HttpError(502, "sources_unavailable", { sources: ["coingecko", "coinpaprika"] });
+
+  const mcap = gecko ? gecko.market_cap : paprika.market_cap;
+  const other = gecko && paprika ? paprika.market_cap : null;
+  const diff = other != null ? Math.round((Math.abs(mcap - other) / mcap) * 10000) / 100 : null;
+  const asOf = gecko?.last_updated ?? paprika?.last_updated ?? iso(ctx.now());
+  const price = gecko ? gecko.current_price : paprika.price;
+  return {
+    asset: `${gecko?.name ?? coin.names[0]} (${coin.symbol})`,
+    asset_type: "crypto",
+    query: input,
+    market_cap_usd: Math.round(mcap),
+    volume_24h_usd: Math.round(gecko ? gecko.total_volume : paprika.volume_24h),
+    price_usd: price,
+    circulating_supply: gecko ? gecko.circulating_supply : null,
+    metrics: `price $${price}; circulating supply ${gecko?.circulating_supply ?? "n/a"} ${coin.symbol}; market cap rank ${gecko?.market_cap_rank ?? "n/a"}`,
+    source: gecko ? "coingecko" : "coinpaprika",
+    cross_check_market_cap_usd: other != null ? Math.round(other) : null,
+    cross_check_difference_pct: diff,
+    as_of: typeof asOf === "string" ? asOf.replace(/\.\d{3}Z$/, "Z") : iso(ctx.now()),
+  };
+}
+
+const fmt = (n: number | null | undefined): string => (n == null ? "n/a" : n.toLocaleString("en-US"));
+
+export function createFinancials(ctx: Ctx, edgar: Edgar) {
+  return async function financials(assetRaw: string): Promise<Record<string, unknown>> {
+    const input = assetRaw.trim();
+    if (!input) throw new HttpError(400, "missing_asset");
+    const coin = findCoin(input);
+    if (coin) return cryptoFinancials(ctx, coin, input);
+
+    const issuer = await edgar.resolve(input);
+    const facts = await edgar.facts(issuer.cik);
+    if (!facts) throw new HttpError(404, "no_xbrl_financials", { company: issuer.name, cik: issuer.cik });
+
+    const shares = sharesOutstanding(facts, ctx.now());
+    const revenue = latestAnnual(facts, REVENUE_TAGS, "USD");
+    const income = latestAnnual(facts, ["NetIncomeLoss", "ProfitLoss"], "USD");
+    const eps = latestAnnual(facts, ["EarningsPerShareDiluted", "EarningsPerShareBasic"], "USD/shares");
+    if (!shares) throw new HttpError(422, "no_current_shares_outstanding", { company: facts.entityName ?? issuer.name, cik: issuer.cik, note: "No share count dated within the last 400 days is tagged in its XBRL filings, so market cap is not guessed." });
+    if (!issuer.tickers.length) throw new HttpError(422, "not_listed", { company: facts.entityName ?? issuer.name, cik: issuer.cik });
+
+    // Several share classes are only summed when every listed class trades at about the same price.
+    const listed = issuer.tickers.slice(0, 3);
+    const quotes = (await Promise.all(listed.map((t) => quote(ctx, t)))).map((q, i) => ({ ticker: listed[i]!, q }));
+    const priced = quotes.filter((x): x is { ticker: string; q: Quote } => x.q != null && x.q.currency === "USD");
+    if (!priced.length) throw new HttpError(502, "price_unavailable", { tickers: listed });
+    const primary = priced[0]!;
+    if (ctx.now() - primary.q.time > 7 * DAY_MS) throw new HttpError(422, "stale_price", { ticker: primary.ticker, price_time: iso(primary.q.time) });
+    if (shares.classes > 1) {
+      const ps = priced.map((x) => x.q.price);
+      if (priced.length < shares.classes || Math.max(...ps) / Math.min(...ps) > 1.05) {
+        throw new HttpError(422, "share_classes_priced_differently", {
+          company: facts.entityName ?? issuer.name,
+          tickers: priced.map((x) => `${x.ticker} $${x.q.price}`),
+        });
+      }
+    }
+
+    const marketCap = Math.round(shares.shares * primary.q.price);
+    const annual = revenue ?? income ?? eps;
+    const metrics = [
+      revenue ? `revenue $${fmt(revenue.val)}` : null,
+      income ? `net income $${fmt(income.val)}` : null,
+      eps ? `diluted EPS $${eps.val}` : null,
+      annual ? `fiscal year ${annual.fy ?? annual.end.slice(0, 4)} ending ${annual.end} (${annual.form}, accession ${annual.accn})` : null,
+      `shares outstanding ${fmt(shares.shares)} as of ${shares.as_of} (${shares.source})`,
+      `price $${primary.q.price} (${primary.ticker})`,
+    ]
+      .filter(Boolean)
+      .join("; ");
+
+    return {
+      asset: `${facts.entityName ?? issuer.name} (${primary.ticker})`,
+      asset_type: "us_listed_company",
+      query: input,
+      company: facts.entityName ?? issuer.name,
+      cik: issuer.cik,
+      ticker: primary.ticker,
+      matched_by: issuer.matched_by,
+      market_cap_usd: marketCap,
+      volume_24h_usd: primary.q.volume != null ? Math.round(primary.q.volume * primary.q.price) : null,
+      price_usd: primary.q.price,
+      price_as_of: iso(primary.q.time),
+      shares_outstanding: shares.shares,
+      shares_as_of: shares.as_of,
+      shares_source: shares.source,
+      share_classes: shares.classes,
+      revenue_usd: revenue?.val ?? null,
+      revenue_tag: revenue?.tag ?? null,
+      net_income_usd: income?.val ?? null,
+      eps_diluted: eps?.val ?? null,
+      fiscal_year: annual?.fy ?? null,
+      fiscal_period: annual?.fp ?? null,
+      period_start: annual?.start ?? null,
+      period_end: annual?.end ?? null,
+      form: annual?.form ?? null,
+      filed: annual?.filed ?? null,
+      accession_number: annual?.accn ?? null,
+      filing_url: annual ? archiveUrl(issuer.cik, annual.accn) : null,
+      metrics,
+      as_of: day(primary.q.time),
+    };
+  };
+}

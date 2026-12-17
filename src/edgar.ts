@@ -1,0 +1,147 @@
+import { coreName, EDGAR_UA, fetchJson, HttpError, normName, TtlCache, type Ctx } from "./core.ts";
+
+export interface Issuer {
+  cik: number;
+  name: string;
+  tickers: string[];
+  matched_by: "ticker" | "cik" | "name" | "name prefix";
+}
+
+interface TickerRow {
+  cik_str: number;
+  ticker: string;
+  title: string;
+}
+
+export const TICKERS_URL = "https://www.sec.gov/files/company_tickers.json";
+export const cik10 = (cik: number): string => String(cik).padStart(10, "0");
+export const factsUrl = (cik: number): string => `https://data.sec.gov/api/xbrl/companyfacts/CIK${cik10(cik)}.json`;
+export const submissionsUrl = (cik: number): string => `https://data.sec.gov/submissions/CIK${cik10(cik)}.json`;
+export const archiveUrl = (cik: number, accession: string, doc?: string): string =>
+  `https://www.sec.gov/Archives/edgar/data/${cik}/${accession.replace(/-/g, "")}/${doc || `${accession}-index.htm`}`;
+
+const edgarInit: RequestInit = { headers: { "user-agent": EDGAR_UA, accept: "application/json" } };
+
+export async function edgarJson(ctx: Ctx, url: string): Promise<any | null> {
+  const { status, json } = await fetchJson(ctx, url, edgarInit);
+  if (status === 404) return null;
+  if (status === 429 || status === 403) throw new HttpError(503, "sec_rate_limited");
+  if (status !== 200 || !json) throw new HttpError(502, "sec_unavailable", { upstream_status: status });
+  return json;
+}
+
+interface Directory {
+  byTicker: Map<string, TickerRow[]>;
+  byCik: Map<number, TickerRow[]>;
+  rows: TickerRow[];
+}
+
+// Words that describe the question rather than name the company.
+const NOISE = /\b(stock|stocks|shares?|equity|company|corporation's|sec|edgar|filings?|fundamentals|financials?|market cap(italisation|italization)?|ticker|nyse|nasdaq)\b/gi;
+
+export function createEdgar(ctx: Ctx) {
+  const dirCache = new TtlCache<Directory>(12 * 3600_000, ctx.now, 2);
+  const docCache = new TtlCache<any>(30 * 60_000, ctx.now, 200);
+
+  async function directory(): Promise<Directory> {
+    const hit = dirCache.get("d");
+    if (hit) return hit;
+    const json = await edgarJson(ctx, TICKERS_URL);
+    if (!json) throw new HttpError(502, "sec_unavailable");
+    const rows = Object.values(json) as TickerRow[];
+    const byTicker = new Map<string, TickerRow[]>();
+    const byCik = new Map<number, TickerRow[]>();
+    for (const r of rows) {
+      byTicker.set(r.ticker.toUpperCase(), [...(byTicker.get(r.ticker.toUpperCase()) ?? []), r]);
+      byCik.set(r.cik_str, [...(byCik.get(r.cik_str) ?? []), r]);
+    }
+    const d = { byTicker, byCik, rows };
+    dirCache.set("d", d);
+    return d;
+  }
+
+  async function cached(url: string): Promise<any | null> {
+    const hit = docCache.get(url);
+    if (hit !== undefined) return hit;
+    const json = await edgarJson(ctx, url);
+    docCache.set(url, json);
+    return json;
+  }
+
+  const issuerOf = (d: Directory, cik: number, matched_by: Issuer["matched_by"]): Issuer => {
+    const rows = d.byCik.get(cik) ?? [];
+    return { cik, name: rows[0]?.title ?? "", tickers: rows.map((r) => r.ticker), matched_by };
+  };
+
+  /** Ticker, CIK or company name -> one SEC registrant; several plausible registrants are refused with the list. */
+  async function resolve(raw: string): Promise<Issuer> {
+    const input = raw.trim();
+    if (!input) throw new HttpError(400, "missing_company");
+    const d = await directory();
+
+    const cikM = input.match(/^(?:cik\s*:?\s*)?(\d{1,10})$/i);
+    if (cikM) {
+      const cik = Number(cikM[1]);
+      if (d.byCik.has(cik)) return issuerOf(d, cik, "cik");
+      const sub = await cached(submissionsUrl(cik));
+      if (!sub) throw new HttpError(404, "unknown_company", { company: input });
+      return { cik, name: sub.name, tickers: sub.tickers ?? [], matched_by: "cik" };
+    }
+
+    const tickerOf = (t: string) => d.byTicker.get(t.toUpperCase().replace(/\./g, "-"))?.[0];
+    const explicit = input.match(/\(([A-Za-z][A-Za-z0-9.\-]{0,9})\)|\$([A-Za-z][A-Za-z0-9.\-]{0,9})\b|\b(?:ticker|symbol)\s*:?\s*([A-Za-z][A-Za-z0-9.\-]{0,9})\b/i);
+    const explicitTicker = explicit ? (explicit[1] ?? explicit[2] ?? explicit[3])! : null;
+    if (explicitTicker) {
+      const row = tickerOf(explicitTicker);
+      if (row) return issuerOf(d, row.cik_str, "ticker");
+      throw new HttpError(404, "unknown_ticker", { ticker: explicitTicker.toUpperCase() });
+    }
+
+    const looksLikeTicker = /^[A-Z][A-Z0-9.\-]{0,9}$/.test(input);
+    if (looksLikeTicker) {
+      const row = tickerOf(input);
+      if (row) return issuerOf(d, row.cik_str, "ticker");
+    }
+
+    const name = input.replace(NOISE, " ").replace(/\s+/g, " ").trim() || input;
+    const full = normName(name);
+    const core = coreName(name);
+    const pick = (test: (r: TickerRow) => boolean): number[] => [...new Set(d.rows.filter(test).map((r) => r.cik_str))];
+
+    for (const [ciks, how] of [
+      [pick((r) => normName(r.title) === full), "name"],
+      [pick((r) => coreName(r.title) === core), "name"],
+      [pick((r) => (coreName(r.title) + " ").startsWith(core + " ")), "name prefix"],
+    ] as const) {
+      if (ciks.length === 1) return issuerOf(d, ciks[0]!, how);
+      if (ciks.length > 1) {
+        const asTicker = tickerOf(name);
+        if (asTicker && ciks.includes(asTicker.cik_str)) return issuerOf(d, asTicker.cik_str, "ticker");
+        throw new HttpError(409, "ambiguous_company", {
+          company: input,
+          candidates: ciks.slice(0, 10).map((c) => {
+            const i = issuerOf(d, c, how);
+            return `${i.name} (CIK ${c}, ${i.tickers.join("/")})`;
+          }),
+        });
+      }
+    }
+
+    // A bare word that is a listed ticker but not a name ("msft") is still a ticker.
+    if (/^[A-Za-z][A-Za-z0-9.\-]{0,9}$/.test(name)) {
+      const row = tickerOf(name);
+      if (row) return issuerOf(d, row.cik_str, "ticker");
+      throw new HttpError(404, "unknown_ticker", { ticker: name.toUpperCase() });
+    }
+    throw new HttpError(404, "unknown_company", { company: input });
+  }
+
+  return {
+    resolve,
+    facts: (cik: number) => cached(factsUrl(cik)),
+    submissions: (cik: number) => cached(submissionsUrl(cik)),
+    extraSubmissions: (name: string) => cached(`https://data.sec.gov/submissions/${name}`),
+  };
+}
+
+export type Edgar = ReturnType<typeof createEdgar>;
