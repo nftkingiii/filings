@@ -32,10 +32,10 @@ const SCENARIOS: { name: string; path: string; query: Record<string, string> }[]
   { name: "registry wrong jurisdiction", path: "/registry", query: { company: "HWUPKR0MPOU8FGXBT394", jurisdiction: "DE" } },
 ];
 
-const KEEP_NAMES = /apple|alphabet|microsoft|berkshire|tesla|quux/i;
+const KEEP_NAMES = /apple|alphabet|microsoft|berkshire|tesla|quux|goldman/i;
 const FACT_TAGS = new Set([
   "Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet",
-  "RevenuesNetOfInterestExpense", "NetIncomeLoss", "ProfitLoss", "EarningsPerShareDiluted", "EarningsPerShareBasic", "EntityCommonStockSharesOutstanding",
+  "RevenuesNetOfInterestExpense", "NetIncomeLoss", "ProfitLoss", "EarningsPerShareDiluted", "EarningsPerShareBasic", "EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding",
 ]);
 
 /** Keep fixtures small: only the parts of each live document the miner reads. */
@@ -60,11 +60,12 @@ function trim(url: string, body: string): string {
       }
       return JSON.stringify(out);
     }
+    if (url.includes("/submissions/CIK") && Array.isArray(j.accessionNumber)) return body; // older-history file: already just rows
     if (url.includes("/submissions/CIK")) {
       const r = j.filings?.recent;
       if (r && r.accessionNumber) {
         // keep the newest 400 rows and every 10-K / 10-Q / 8-K, whatever their age
-        const idx = r.accessionNumber.map((_: unknown, i: number) => i).filter((i: number) => i < 400 || ["10-K", "10-Q", "8-K", "20-F"].includes(r.form[i]));
+        const idx = r.accessionNumber.map((_: unknown, i: number) => i).filter((i: number) => i < 400 || /^(10-K|10-Q|8-K|20-F)/.test(r.form[i]));
         for (const k of Object.keys(r)) r[k] = idx.map((i: number) => r[k][i]);
       }
       if (j.filings) j.filings.files = j.filings.files ?? [];

@@ -68,12 +68,12 @@ export async function fetchJson(ctx: Ctx, url: string, init?: RequestInit): Prom
 }
 
 const SUFFIX: Record<string, string> = {
+  "public limited company": "plc",
   incorporated: "inc",
   corporation: "corp",
   company: "co",
   limited: "ltd",
   "l l c": "llc",
-  "public limited company": "plc",
   "aktiengesellschaft": "ag",
   "societas europaea": "se",
 };
