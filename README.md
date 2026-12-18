@@ -4,7 +4,7 @@ A Telegraph miner that answers company questions from SEC EDGAR and GLEIF, and r
 
 | Intent | Endpoint | Source |
 |---|---|---|
-| `FINANCIAL_DATA_GENERAL` | `GET /financials?asset=` | EDGAR XBRL companyfacts + `company_tickers.json`, Yahoo Finance chart quote; major crypto: CoinGecko cross-checked with Coinpaprika |
+| `FINANCIAL_DATA_GENERAL` | `GET /financials?asset=` | EDGAR XBRL companyfacts + `company_tickers.json`, Yahoo Finance chart quote; tokens: CoinGecko search/markets cross-checked with Coinpaprika; countries: World Bank `CM.MKT.LCAP.CD` |
 | `REGULATORY_FILING_MONITOR_GENERAL` | `GET /filings?entity=&period=[&form=]` | EDGAR submissions API |
 | `CORPORATE_REGISTRY_LOOKUP_GENERAL` | `GET /registry?company=&jurisdiction=` | GLEIF LEI records and parent relationships |
 | `VENDOR_VERIFY_GENERAL` | `GET /vendor-verify?vendor=&vat_number=` | EDGAR submissions (EIN) + GLEIF (registration number, LEI, entity status) |
@@ -23,6 +23,7 @@ A Telegraph miner that answers company questions from SEC EDGAR and GLEIF, and r
 ## Behaviour and limits
 
 - **Tickers and names**: tickers resolve through `company_tickers.json`; names must match a registrant exactly or by prefix. Several matches are refused with the candidates (`409 ambiguous_company`); a ticker that is not listed is `404 unknown_ticker`.
+- **Asset routing** (`/financials?asset=`, "company, token or market"): `Name (SYMBOL)` is split first. (1) A large-asset table entry, or a bracketed symbol that exactly matches a ranked CoinGecko token whose name fits (and is not an SEC ticker, and the name has no company words such as Inc), is a token: `market_cap_usd`, `volume_24h_usd`, a Coinpaprika cross-check when it has one exact match. Several same-symbol tokens: the best-ranked one whose name fits. (2) A country name, `US`, `world`, or phrasings like "market cap of Germany" / "Japan stock market" is a market, never a company search: the total market capitalisation of listed domestic companies from the World Bank, most recent year with data, `as_of` is that year (`"2025"`), `volume_24h_usd` null, confidence 0.9 for a figure one year old and lower for older ones; no figure is `404 no_market_data`. (3) Otherwise a US-listed company, with `Name (TICKER)` preferring the bracketed ticker; a bare name that is no registrant is tried as a token name last. Nothing matching is refused (`unknown_ticker` / `unknown_company`). Exchanges (NYSE, Nasdaq, WFE members) are not served as markets: WFE has no keyless feed and the World Bank series is by country.
 - **Fundamentals**: latest full fiscal year (340-380 day period) from an annual filing (10-K, 20-F, 40-F), taking the filing that first reported it. Market cap = shares outstanding x latest quote. Shares are the cover-page figure or the balance-sheet figure, whichever is newer, and must be dated within 400 days; otherwise `422 no_current_shares_outstanding` (Berkshire is refused this way: its tagged series stops in 2011). Multi-class issuers are only answered when every class is priced within 5%. The quote is a free public feed, so market cap is only as fresh as it.
 - **Filing monitor**: counts by filing date, exact form match (`10-K` does not count `10-K/A`; amendments are reported separately). The form can be in `entity` ("Tesla 8-K") or `form`. Periods: `last 12 months`, `2025`, `Q3 2025`, `2025-06`, `2025-01-01 to 2025-06-30`, `since 2024-01-01`, `latest`; anything else is `400 unknown_period`. A form not filed gives `filing_count: 0`, not an error. At most 100 filings are listed.
 - **Registry**: matches the exact legal name (ignoring legal-form words), a registration number or a LEI; a name that matches several entities is `409 ambiguous_company` with candidates, names that only resemble the query are `404 no_exact_match` with the closest ones listed, and a jurisdiction that differs from the record is `409 jurisdiction_mismatch`. `active` is the entity status; whether the LEI renewal is current (`ISSUED`, `LAPSED`, `RETIRED`) is reported separately in `lei_status`, so an active company with a lapsed LEI is `active: true, lei_status: LAPSED`. No parent is reported when GLEIF has none.
@@ -35,7 +36,7 @@ A Telegraph miner that answers company questions from SEC EDGAR and GLEIF, and r
 
 ```powershell
 npm install
-npm test            # 39 tests, offline, replay recorded live responses
+npm test            # 46 tests, offline, replay recorded live responses
 npm run typecheck
 $env:PORT=8093; npm start
 npm run live        # hits the real APIs; add -- --record to refresh test/fixtures/recorded.json

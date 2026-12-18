@@ -43,7 +43,9 @@ endpoints:
     description: >
       FINANCIAL_DATA_GENERAL. Market capitalisation in US dollars for a US-listed company (shares outstanding from EDGAR
       times the latest quote), with latest-fiscal-year revenue, net income, diluted EPS, fiscal period and filing
-      accession in metrics. Major crypto assets are answered from CoinGecko cross-checked with Coinpaprika.
+      accession in metrics. Crypto tokens ("Render Token (RENDER)", Bitcoin) are answered from CoinGecko cross-checked with
+      Coinpaprika, with 24-hour volume. A country or "world" returns the total stock-market capitalisation of its listed
+      companies from the World Bank (most recent year, as_of is that year, no volume).
     intents: [FINANCIAL_DATA_GENERAL]
     params:
       query:
@@ -51,7 +53,7 @@ endpoints:
           - name: asset
             type: string
             intents: ["*"]
-            description: "Company name, ticker or CIK (for example AAPL, Microsoft) or a major crypto asset (Bitcoin)."
+            description: "Company, token or market: a company name, ticker or CIK (Apple Inc. (AAPL)), a crypto token (Render Token (RENDER), Bitcoin) or a country (Japan)."
 
   - path: /filings
     external_path: /filings
@@ -138,7 +140,7 @@ input_schema:
   properties:
     asset:
       type: string
-      description: Company, ticker or crypto asset.
+      description: Company, token or market (country).
     entity:
       type: string
       description: Company or ticker, optionally with a form type.

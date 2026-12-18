@@ -1,5 +1,7 @@
 import { day, fetchJson, HttpError, iso, type Ctx } from "./core.ts";
 import { archiveUrl, type Edgar } from "./edgar.ts";
+import { createMarkets } from "./markets.ts";
+import { createTokens, splitAsset } from "./tokens.ts";
 
 interface Fact {
   start?: string;
@@ -90,7 +92,7 @@ async function quote(ctx: Ctx, ticker: string): Promise<Quote | null> {
 }
 
 // ---- crypto: a fixed table of large assets so a symbol is never matched to the wrong coin ----
-interface Coin {
+export interface Coin {
   symbol: string;
   names: string[];
   gecko: string;
@@ -117,7 +119,7 @@ export const COINS: Coin[] = [
   { symbol: "UNI", names: ["uniswap"], gecko: "uniswap", paprika: "uni-uniswap" },
 ];
 
-const EQUITY_WORDS = /\b(stock|shares?|inc|corp|corporation|company|equity|nyse|nasdaq)\b/i;
+export const EQUITY_WORDS = /\b(stock|shares?|inc|corp|corporation|company|equity|nyse|nasdaq)\b/i;
 
 export function findCoin(raw: string): Coin | null {
   const s = raw.toLowerCase().replace(/\b(token|coin|crypto|cryptocurrency|price|market cap|usd)\b/g, " ").replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
@@ -128,10 +130,10 @@ export function findCoin(raw: string): Coin | null {
   return bySymbol ?? null;
 }
 
-async function cryptoFinancials(ctx: Ctx, coin: Coin, input: string): Promise<Record<string, unknown>> {
+export async function cryptoFinancials(ctx: Ctx, coin: Coin, input: string): Promise<Record<string, unknown>> {
   const [g, p] = await Promise.all([
     fetchJson(ctx, `https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&ids=${coin.gecko}`, { headers: { accept: "application/json" } }).catch(() => null),
-    fetchJson(ctx, `https://api.coinpaprika.com/v1/tickers/${coin.paprika}?quotes=USD`).catch(() => null),
+    coin.paprika ? fetchJson(ctx, `https://api.coinpaprika.com/v1/tickers/${coin.paprika}?quotes=USD`).catch(() => null) : Promise.resolve(null),
   ]);
   const gRow = g?.status === 200 && Array.isArray(g.json) ? g.json[0] : null;
   const gecko = gRow && typeof gRow.market_cap === "number" && gRow.market_cap > 0 ? gRow : null;
@@ -145,7 +147,7 @@ async function cryptoFinancials(ctx: Ctx, coin: Coin, input: string): Promise<Re
   const asOf = gecko?.last_updated ?? paprika?.last_updated ?? iso(ctx.now());
   const price = gecko ? gecko.current_price : paprika.price;
   return {
-    asset: `${gecko?.name ?? coin.names[0]} (${coin.symbol})`,
+    asset: `${gecko?.name ?? coin.names[0]!.replace(/\b[a-z]/g, (c) => c.toUpperCase())} (${coin.symbol})`,
     asset_type: "crypto",
     query: input,
     market_cap_usd: Math.round(mcap),
@@ -163,13 +165,37 @@ async function cryptoFinancials(ctx: Ctx, coin: Coin, input: string): Promise<Re
 const fmt = (n: number | null | undefined): string => (n == null ? "n/a" : n.toLocaleString("en-US"));
 
 export function createFinancials(ctx: Ctx, edgar: Edgar) {
+  const markets = createMarkets(ctx);
+  const tokens = createTokens(ctx);
+  const isSecTicker = (sym: string): Promise<boolean> => edgar.resolve(`(${sym})`).then(() => true, () => false);
+
   return async function financials(assetRaw: string): Promise<Record<string, unknown>> {
     const input = assetRaw.trim();
     if (!input) throw new HttpError(400, "missing_asset");
-    const coin = findCoin(input);
-    if (coin) return cryptoFinancials(ctx, coin, input);
+    const { name, symbol } = splitAsset(input);
 
-    const issuer = await edgar.resolve(input);
+    // 1. the large-asset table, then any token whose bracketed symbol and name match
+    const coin = findCoin(input) ?? findCoin(symbol ?? "") ?? (symbol ? findCoin(name) : null);
+    if (coin) return cryptoFinancials(ctx, coin, input);
+    if (symbol && !EQUITY_WORDS.test(name) && !(await isSecTicker(symbol))) {
+      const t = await tokens.bySymbol(symbol, name);
+      if (t) return cryptoFinancials(ctx, t, input);
+    }
+    // 2. a country or the world: total stock-market capitalisation
+    const market = await markets(input);
+    if (market) return market;
+
+    // 3. a US-listed company; a bare name that is no registrant may still be a token
+    let issuer;
+    try {
+      issuer = await edgar.resolve(input);
+    } catch (e) {
+      if (e instanceof HttpError && (e.code === "unknown_company" || e.code === "unknown_ticker")) {
+        const t = await tokens.byName(name || input);
+        if (t) return cryptoFinancials(ctx, t, input);
+      }
+      throw e;
+    }
     const facts = await edgar.facts(issuer.cik);
     if (!facts) throw new HttpError(404, "no_xbrl_financials", { company: issuer.name, cik: issuer.cik });
 

@@ -20,6 +20,9 @@ for (const [k, v] of Object.entries({
   "ivory coast": "CI", turkey: "TR", vietnam: "VN", taiwan: "TW",
 })) COUNTRY_BY_NAME.set(k, v);
 
+/** "Japan", "UK", "United States of America" -> ISO 3166 alpha-2, or null. */
+export const countryCodeOf = (name: string): string | null => COUNTRY_BY_NAME.get(normName(name)) ?? null;
+
 const US_STATES: Record<string, string> = {
   alabama: "AL", alaska: "AK", arizona: "AZ", arkansas: "AR", california: "CA", colorado: "CO", connecticut: "CT", delaware: "DE",
   florida: "FL", georgia: "GA", hawaii: "HI", idaho: "ID", illinois: "IL", indiana: "IN", iowa: "IA", kansas: "KS", kentucky: "KY",

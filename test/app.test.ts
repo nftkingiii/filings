@@ -7,6 +7,9 @@ import { coreName, normName } from "../src/core.ts";
 import { normForm, splitEntity } from "../src/filings.ts";
 import { parsePeriod } from "../src/period.ts";
 import { parseJurisdiction } from "../src/registry.ts";
+import { explain } from "../src/explain.ts";
+import { marketKey } from "../src/markets.ts";
+import { splitAsset } from "../src/tokens.ts";
 import { createWikidata } from "../src/wikidata.ts";
 import { ctxFor, replayFetch, type Scenario } from "./replay.ts";
 
@@ -401,6 +404,82 @@ test("identity: a non-SEC company is answered from GLEIF alone, and a web domain
   assert.equal(d.r.body.error, "domain_not_supported");
   const u = await replay("identity unknown");
   assert.equal(u.r.status, 404);
+});
+
+// ---- FINANCIAL_DATA_GENERAL: tokens, markets and "Name (TICKER)" ----
+
+test("financials: the validator's four asset kinds all answer with a market_cap_usd", async () => {
+  for (const [name, type] of [["financials market Qatar", "market"], ["financials market Japan", "market"], ["financials token Render Token (RENDER)", "crypto"], ["financials company Apple Inc. (AAPL)", "us_listed_company"]] as const) {
+    const { r } = await replay(name);
+    assert.equal(r.status, 200, name);
+    assert.equal(r.body.asset_type, type, name);
+    assert.ok((r.body.market_cap_usd as number) > 1e8, name);
+    assert.equal(typeof r.body.metrics, "string", name);
+  }
+});
+
+test("financials: a country is a market, never an ambiguous company search", async () => {
+  const j = (await replay("financials market Japan")).r.body;
+  assert.equal(j.asset, "Japan");
+  assert.equal(j.as_of, "2025");
+  assert.equal(j.data_year, 2025);
+  assert.equal(j.volume_24h_usd, null);
+  assert.ok((j.market_cap_usd as number) > 5e12 && (j.market_cap_usd as number) < 1e13);
+  assert.equal(j.error, undefined);
+  const q = (await replay("financials market Qatar")).r.body;
+  assert.ok((q.market_cap_usd as number) > 1e11 && (q.market_cap_usd as number) < 3e11);
+});
+
+test("financials: market phrasings, the world and a country with no figure", async () => {
+  const us = await replay("financials market phrase US stock market");
+  assert.equal(us.r.body.asset, "United States");
+  const w = await replay("financials market world");
+  assert.equal(w.r.body.asset, "World");
+  assert.ok((w.r.body.market_cap_usd as number) > (us.r.body.market_cap_usd as number));
+  const n = await replay("financials market no figure");
+  assert.equal(n.r.status, 404);
+  assert.equal(n.r.body.error, "no_market_data");
+});
+
+test("financials: market confidence falls with the age of the World Bank year", () => {
+  const conf = (age: number) => explain("/financials", { asset_type: "market", asset: "X", market_cap_usd: 1e9, data_year: 2026 - age, data_age_years: age }).confidence;
+  assert.ok(conf(1) > conf(2) && conf(2) > conf(3) && conf(3) > conf(6));
+  assert.equal(marketKey("Japan"), "JP");
+  assert.equal(marketKey("market cap of Germany"), "DE");
+  assert.equal(marketKey("Apple Inc."), null);
+  assert.equal(marketKey("AAPL"), null);
+});
+
+test("financials: a bracketed symbol finds a token beyond the fixed table and fills volume and a cross-check", async () => {
+  const { r } = await replay("financials token Render Token (RENDER)");
+  assert.equal(r.body.asset, "Render (RENDER)");
+  assert.equal(typeof r.body.volume_24h_usd, "number");
+  assert.ok((r.body.volume_24h_usd as number) > 0);
+  assert.ok(r.body.cross_check_difference_pct != null);
+  const t = await replay("financials token Bittensor (TAO)");
+  assert.equal(t.r.status, 200);
+  assert.equal(t.r.body.asset_type, "crypto");
+  const a = await replay("financials token by name Aave");
+  assert.equal(a.r.body.asset, "Aave (AAVE)");
+  const l = await replay("financials table token Chainlink (LINK)");
+  assert.equal(l.r.body.asset, "Chainlink (LINK)");
+});
+
+test("financials: Name (TICKER) prefers the bracketed ticker for companies, and nothing-matches is refused", async () => {
+  const a = (await replay("financials company Apple Inc. (AAPL)")).r.body;
+  assert.equal(a.ticker, "AAPL");
+  const m = (await replay("financials company Microsoft (MSFT)")).r.body;
+  assert.equal(m.ticker, "MSFT");
+  assert.equal(m.asset_type, "us_listed_company");
+  const z = await replay("financials nothing matches");
+  assert.equal(z.r.status, 404);
+  assert.equal(z.r.body.market_cap_usd, undefined);
+});
+
+test("financials: tokens are never taken for a listed company's ticker, and splitAsset parses brackets", () => {
+  assert.deepEqual(splitAsset("Render Token (RENDER)"), { name: "Render Token", symbol: "RENDER" });
+  assert.deepEqual(splitAsset("Apple Inc. ($aapl)"), { name: "Apple Inc.", symbol: "AAPL" });
+  assert.deepEqual(splitAsset("Japan"), { name: "Japan", symbol: null });
 });
 
 // ---- plumbing ----

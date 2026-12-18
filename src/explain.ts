@@ -20,6 +20,14 @@ const usd = (v: unknown): string => {
 export function explain(path: string, b: Body): { answer: string; confidence: number; reason: string } {
   switch (path) {
     case "/financials": {
+      if (b.asset_type === "market") {
+        const age = Number(b.data_age_years);
+        return {
+          answer: `${b.asset} has a total stock-market capitalisation of ${usd(b.market_cap_usd)} (listed domestic companies, ${b.data_year}).`,
+          confidence: age <= 1 ? 0.9 : age === 2 ? 0.8 : age <= 4 ? 0.65 : 0.5,
+          reason: `World Bank indicator CM.MKT.LCAP.CD, the most recent year with a figure for ${b.asset} (${b.data_year}, ${age} year${age === 1 ? "" : "s"} old); it is an annual end-of-year total, so it lags the live market, and confidence falls with the age of the figure.`,
+        };
+      }
       if (b.asset_type === "crypto") {
         const agree = b.cross_check_difference_pct != null && Number(b.cross_check_difference_pct) <= 2;
         return {
