@@ -1,7 +1,10 @@
 import { fetchJson, HttpError, normName, TtlCache, type Ctx } from "./core.ts";
 import { countryCodeOf } from "./registry.ts";
 
-const URL_ALL = "https://api.worldbank.org/v2/country/all/indicator/CM.MKT.LCAP.CD?format=json&mrnev=1&per_page=400";
+const bulk = (indicator: string) => `https://api.worldbank.org/v2/country/all/indicator/${indicator}?format=json&mrnev=1&per_page=400`;
+const URL_ALL = bulk("CM.MKT.LCAP.CD");
+const URL_TRADED = bulk("CM.MKT.TRAD.CD");
+const TRADING_DAYS = 252;
 
 interface Row {
   iso2: string;
@@ -42,23 +45,23 @@ export function marketKey(raw: string): string | null {
 export function createMarkets(ctx: Ctx) {
   const cache = new TtlCache<Row[]>(12 * 3600_000, ctx.now, 2);
 
-  async function load(): Promise<Row[]> {
-    const hit = cache.get("all");
+  async function load(url: string): Promise<Row[]> {
+    const hit = cache.get(url);
     if (hit) return hit;
-    const { status, json } = await fetchJson(ctx, URL_ALL, { headers: { accept: "application/json" } });
+    const { status, json } = await fetchJson(ctx, url, { headers: { accept: "application/json" } });
     const data = Array.isArray(json) ? json[1] : null;
     if (status !== 200 || !Array.isArray(data)) throw new HttpError(502, "worldbank_unavailable", { upstream_status: status });
     const rows: Row[] = data
       .filter((r: any) => typeof r.value === "number" && r.value > 0 && /^\d{4}$/.test(r.date))
       .map((r: any) => ({ iso2: String(r.country.id), name: String(r.country.value), year: Number(r.date), value: r.value }));
-    cache.set("all", rows);
+    cache.set(url, rows);
     return rows;
   }
 
   return async function market(input: string): Promise<Record<string, unknown> | null> {
     const key = marketKey(input);
     if (!key) return null;
-    const rows = await load();
+    const rows = await load(URL_ALL);
     const row = rows.find((r) => r.iso2 === key) ?? rows.find((r) => normName(r.name) === normName(key));
     if (!row) {
       throw new HttpError(404, "no_market_data", {
@@ -66,16 +69,28 @@ export function createMarkets(ctx: Ctx) {
         note: "The World Bank series of listed-company market capitalisation has no figure for this country (no domestic exchange, or it is not reported).",
       });
     }
+    // annual value traded is only an extra: without it the volume stays null
+    const traded = (await load(URL_TRADED).catch(() => [] as Row[])).find((r) => r.iso2 === row.iso2) ?? null;
+    const daily = traded ? Math.round(traded.value / TRADING_DAYS) : null;
+    const mcap = Math.round(row.value);
     const age = new Date(ctx.now()).getUTCFullYear() - row.year;
     return {
       asset: row.name,
       asset_type: "market",
       query: input,
-      market_cap_usd: Math.round(row.value),
-      volume_24h_usd: null,
+      market_cap_usd: mcap,
+      volume_24h_usd: daily,
+      volume_is_estimate: daily != null,
+      annual_value_traded_usd: traded ? Math.round(traded.value) : null,
+      annual_value_traded_year: traded?.year ?? null,
       data_year: row.year,
       data_age_years: age,
-      metrics: `total market capitalisation of listed domestic companies, ${row.year}, current US dollars (World Bank indicator CM.MKT.LCAP.CD)`,
+      metrics: [
+        `market cap $${mcap.toLocaleString("en-US")} (end of ${row.year}, listed domestic companies, current US dollars, World Bank CM.MKT.LCAP.CD)`,
+        traded
+          ? `estimated daily traded value $${daily!.toLocaleString("en-US")} (estimate: ${traded.year} annual stocks traded $${Math.round(traded.value).toLocaleString("en-US")} divided by ${TRADING_DAYS} trading days, World Bank CM.MKT.TRAD.CD)`
+          : "daily traded value not available",
+      ].join("; "),
       source: "World Bank CM.MKT.LCAP.CD",
       source_url: `https://data.worldbank.org/indicator/CM.MKT.LCAP.CD?locations=${row.iso2}`,
       as_of: String(row.year),

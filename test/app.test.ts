@@ -9,6 +9,7 @@ import { parsePeriod } from "../src/period.ts";
 import { parseJurisdiction } from "../src/registry.ts";
 import { explain } from "../src/explain.ts";
 import { marketKey } from "../src/markets.ts";
+import { cryptoSignal, resembles } from "../src/resemble.ts";
 import { splitAsset } from "../src/tokens.ts";
 import { createWikidata } from "../src/wikidata.ts";
 import { ctxFor, replayFetch, type Scenario } from "./replay.ts";
@@ -423,7 +424,11 @@ test("financials: a country is a market, never an ambiguous company search", asy
   assert.equal(j.asset, "Japan");
   assert.equal(j.as_of, "2025");
   assert.equal(j.data_year, 2025);
-  assert.equal(j.volume_24h_usd, null);
+  assert.equal(j.volume_24h_usd, Math.round((j.annual_value_traded_usd as number) / 252));
+  assert.equal(j.volume_is_estimate, true);
+  assert.match(String(j.metrics), /^market cap \$[\d,]+ \(end of 2025/);
+  assert.match(String(j.metrics), /estimated daily traded value .*estimate: 2025 annual/);
+  assert.match(String(j.answer), /^Japan stock market capitalisation: \$\d+\.\d\d trillion .*end of 2025/);
   assert.ok((j.market_cap_usd as number) > 5e12 && (j.market_cap_usd as number) < 1e13);
   assert.equal(j.error, undefined);
   const q = (await replay("financials market Qatar")).r.body;
@@ -473,13 +478,80 @@ test("financials: Name (TICKER) prefers the bracketed ticker for companies, and 
   assert.equal(m.asset_type, "us_listed_company");
   const z = await replay("financials nothing matches");
   assert.equal(z.r.status, 404);
+  assert.equal(z.r.body.error, "name_ticker_mismatch");
   assert.equal(z.r.body.market_cap_usd, undefined);
 });
 
-test("financials: tokens are never taken for a listed company's ticker, and splitAsset parses brackets", () => {
-  assert.deepEqual(splitAsset("Render Token (RENDER)"), { name: "Render Token", symbol: "RENDER" });
-  assert.deepEqual(splitAsset("Apple Inc. ($aapl)"), { name: "Apple Inc.", symbol: "AAPL" });
-  assert.deepEqual(splitAsset("Japan"), { name: "Japan", symbol: null });
+test("financials: splitAsset parses brackets, including two symbols", () => {
+  assert.deepEqual(splitAsset("Render Token (RENDER)"), { name: "Render Token", symbols: ["RENDER"] });
+  assert.deepEqual(splitAsset("Apple Inc. ($aapl)"), { name: "Apple Inc.", symbols: ["AAPL"] });
+  assert.deepEqual(splitAsset("Polygon (MATIC/POL)"), { name: "Polygon", symbols: ["MATIC", "POL"] });
+  assert.deepEqual(splitAsset("Japan"), { name: "Japan", symbols: [] });
+});
+
+test("financials: VeChain (VET) is the token, never Vermilion Energy, which answers only to its own name", async () => {
+  const v = (await replay("financials token VeChain (VET)")).r.body;
+  assert.equal(v.asset, "VeChain (VET)");
+  assert.equal(v.asset_type, "crypto");
+  assert.equal(v.cik, undefined);
+  const e = (await replay("financials company Vermilion Energy (VET)")).r.body;
+  assert.equal(e.ticker, "VET");
+  assert.equal(e.asset_type, "us_listed_company");
+  const m = await replay("financials mismatch Banana Republic (VET)");
+  assert.equal(m.r.status, 404);
+  assert.equal(m.r.body.error, "name_ticker_mismatch");
+  assert.equal(m.r.body.market_cap_usd, undefined);
+});
+
+test("financials: named tokens resolve, including renamed ones, with their own asset names", async () => {
+  const want: [string, string][] = [
+    ["financials token Ripple (XRP)", "XRP (XRP)"],
+    ["financials token Render Token (RENDER)", "Render (RENDER)"],
+    ["financials table token Chainlink (LINK)", "Chainlink (LINK)"],
+    ["financials token Polygon (MATIC/POL)", "Polygon (POL)"],
+    ["financials table Polygon (MATIC)", "Polygon (POL)"],
+    ["financials token Toncoin (TON)", "Toncoin (TON)"],
+    ["financials token Uniswap (UNI)", "Uniswap (UNI)"],
+  ];
+  for (const [name, asset] of want) {
+    const { r } = await replay(name);
+    assert.equal(r.status, 200, name);
+    assert.equal(r.body.asset, asset, name);
+    assert.ok((r.body.market_cap_usd as number) > 1e8, name);
+  }
+  assert.equal((await replay("financials company Apple Inc. (AAPL)")).r.body.ticker, "AAPL");
+  assert.equal((await replay("financials company Google (GOOGL)")).r.body.company, "Alphabet Inc.");
+});
+
+test("financials: name resemblance and crypto signals", () => {
+  assert.ok(resembles("Apple", ["Apple Inc."], "AAPL"));
+  assert.ok(resembles("IBM", ["INTERNATIONAL BUSINESS MACHINES CORP"], "IBM"));
+  assert.ok(resembles("JP Morgan", ["JPMORGAN CHASE & CO"], "JPM"));
+  assert.ok(!resembles("VeChain", ["VERMILION ENERGY INC."], "VET"));
+  for (const n of ["Render Token", "VeChain", "Toncoin", "Render Network"]) assert.ok(cryptoSignal(n), n);
+  for (const n of ["Apple Inc.", "Palo Alto Networks", "Vermilion Energy"]) assert.ok(!cryptoSignal(n), n);
+});
+
+// a token outside the large-asset table whose symbol is also a listed ticker, served from synthetic sources
+function sharedSymbol() {
+  const f = async (url: string) => {
+    const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status });
+    if (url.endsWith("company_tickers.json")) return json({ 0: { cik_str: 1, ticker: "WDG", title: "Wedge Drilling Inc" } });
+    if (url.includes("submissions/CIK")) return json({ name: "Wedge Drilling Inc", formerNames: [] });
+    if (url.includes("/search?query=WDG")) return json({ coins: [{ id: "widgetchain", name: "Widgetchain", symbol: "WDG", market_cap_rank: 200 }] });
+    if (url.includes("/coins/markets")) return json([{ name: "Widgetchain", market_cap: 5e8, total_volume: 1e6, current_price: 1, circulating_supply: 5e8, last_updated: "2026-12-18T00:00:00.000Z" }]);
+    return json({}, 404);
+  };
+  return createApp(ctxFor(f, Date.UTC(2026, 11, 18)));
+}
+
+test("financials: a token sharing a listed ticker is chosen by its name, in the generic path too", async () => {
+  const r = await sharedSymbol()("/financials", new URLSearchParams({ asset: "Widgetchain (WDG)" }));
+  assert.equal(r.status, 200);
+  assert.equal(r.body.asset, "Widgetchain (WDG)");
+  assert.equal(r.body.market_cap_usd, 5e8);
+  const bad = await sharedSymbol()("/financials", new URLSearchParams({ asset: "Something Else (WDG)" }));
+  assert.equal(bad.body.error, "name_ticker_mismatch");
 });
 
 // ---- plumbing ----

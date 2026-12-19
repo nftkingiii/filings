@@ -25,6 +25,16 @@ const SCENARIOS: { name: string; path: string; query: Record<string, string> }[]
   { name: "financials token by name Aave", path: "/financials", query: { asset: "Aave" } },
   { name: "financials table token Chainlink (LINK)", path: "/financials", query: { asset: "Chainlink (LINK)" } },
   { name: "financials company Microsoft (MSFT)", path: "/financials", query: { asset: "Microsoft (MSFT)" } },
+  { name: "financials token VeChain (VET)", path: "/financials", query: { asset: "VeChain (VET)" } },
+  { name: "financials token Ripple (XRP)", path: "/financials", query: { asset: "Ripple (XRP)" } },
+  { name: "financials token Polygon (MATIC/POL)", path: "/financials", query: { asset: "Polygon (MATIC/POL)" } },
+  { name: "financials token Toncoin (TON)", path: "/financials", query: { asset: "Toncoin (TON)" } },
+  { name: "financials token Uniswap (UNI)", path: "/financials", query: { asset: "Uniswap (UNI)" } },
+  { name: "financials table Polygon (MATIC)", path: "/financials", query: { asset: "Polygon (MATIC)" } },
+  { name: "financials company Vermilion Energy (VET)", path: "/financials", query: { asset: "Vermilion Energy (VET)" } },
+  { name: "financials company Google (GOOGL)", path: "/financials", query: { asset: "Google (GOOGL)" } },
+  { name: "financials mismatch Banana Republic (VET)", path: "/financials", query: { asset: "Banana Republic (VET)" } },
+  { name: "financials market Hong Kong SAR, China", path: "/financials", query: { asset: "Hong Kong SAR, China" } },
   { name: "financials nothing matches", path: "/financials", query: { asset: "Zzqxv Nonexistent Thing (ZZQXV)" } },
   { name: "filings Apple 10-K 12 months", path: "/filings", query: { entity: "Apple Inc.", period: "last 12 months", form: "10-K" } },
   { name: "filings Tesla 8-K from text", path: "/filings", query: { entity: "Tesla 8-K", period: "last 90 days" } },
@@ -60,7 +70,7 @@ const SCENARIOS: { name: string; path: string; query: Record<string, string> }[]
   { name: "identity unknown", path: "/identity", query: { company: "Quuxbarbaz Holdings Intergalactic" } },
 ];
 
-const KEEP_NAMES = /apple|alphabet|microsoft|berkshire|tesla|quux|goldman|nvidia|plug power/i;
+const KEEP_NAMES = /apple|alphabet|microsoft|berkshire|tesla|quux|goldman|nvidia|plug power|vermilion/i;
 const FACT_TAGS = new Set([
   "Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet",
   "RevenuesNetOfInterestExpense", "NetIncomeLoss", "ProfitLoss", "EarningsPerShareDiluted", "EarningsPerShareBasic", "EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding",

@@ -23,7 +23,7 @@ export function explain(path: string, b: Body): { answer: string; confidence: nu
       if (b.asset_type === "market") {
         const age = Number(b.data_age_years);
         return {
-          answer: `${b.asset} has a total stock-market capitalisation of ${usd(b.market_cap_usd)} (listed domestic companies, ${b.data_year}).`,
+          answer: `${b.asset} stock market capitalisation: ${usd(b.market_cap_usd)} (${num(b.market_cap_usd, 0)} USD) at end of ${b.data_year}, all listed domestic companies.${b.volume_24h_usd != null ? ` Estimated daily traded value about ${usd(b.volume_24h_usd)} (${b.annual_value_traded_year} annual total divided by 252).` : ""}`,
           confidence: age <= 1 ? 0.9 : age === 2 ? 0.8 : age <= 4 ? 0.65 : 0.5,
           reason: `World Bank indicator CM.MKT.LCAP.CD, the most recent year with a figure for ${b.asset} (${b.data_year}, ${age} year${age === 1 ? "" : "s"} old); it is an annual end-of-year total, so it lags the live market, and confidence falls with the age of the figure.`,
         };

@@ -45,7 +45,8 @@ endpoints:
       times the latest quote), with latest-fiscal-year revenue, net income, diluted EPS, fiscal period and filing
       accession in metrics. Crypto tokens ("Render Token (RENDER)", Bitcoin) are answered from CoinGecko cross-checked with
       Coinpaprika, with 24-hour volume. A country or "world" returns the total stock-market capitalisation of its listed
-      companies from the World Bank (most recent year, as_of is that year, no volume).
+      companies from the World Bank (most recent year, as_of is that year); volume_24h_usd there is an estimate (annual value
+      traded divided by 252) and is labelled as one in metrics. A symbol and name are checked against each other.
     intents: [FINANCIAL_DATA_GENERAL]
     params:
       query:

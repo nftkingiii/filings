@@ -4,10 +4,10 @@ import type { Coin } from "./financials.ts";
 const GECKO = "https://api.coingecko.com/api/v3";
 const PAPRIKA = "https://api.coinpaprika.com/v1";
 
-/** "Render Token (RENDER)" -> { name: "Render Token", symbol: "RENDER" }; no brackets -> symbol null. */
-export function splitAsset(raw: string): { name: string; symbol: string | null } {
-  const m = raw.trim().match(/^(.*?)\s*\(\s*\$?([A-Za-z0-9.\-]{1,12})\s*\)\s*$/);
-  return m ? { name: m[1]!.trim(), symbol: m[2]!.toUpperCase() } : { name: raw.trim(), symbol: null };
+/** "Render Token (RENDER)" -> name "Render Token", symbols ["RENDER"]; "Polygon (MATIC/POL)" -> ["MATIC","POL"]. */
+export function splitAsset(raw: string): { name: string; symbols: string[] } {
+  const m = raw.trim().match(/^(.*?)\s*\(\s*\$?([A-Za-z0-9.\-]{1,12}(?:\s*[\/,]\s*[A-Za-z0-9.\-]{1,12})*)\s*\)\s*$/);
+  return m ? { name: m[1]!.trim(), symbols: m[2]!.toUpperCase().split(/\s*[\/,]\s*/) } : { name: raw.trim(), symbols: [] };
 }
 
 const WORDS = /\b(token|coin|crypto|cryptocurrency|network|protocol)\b/g;
@@ -48,7 +48,7 @@ export function createTokens(ctx: Ctx) {
       const exact = (await search(symbol)).filter((h) => h.symbol.toUpperCase() === symbol.toUpperCase());
       if (!exact.length) return null;
       const n = bare(name);
-      const named = n ? exact.filter((h) => bare(h.name) === n || bare(h.name).includes(n) || n.includes(bare(h.name))) : exact;
+      const named = n ? exact.filter((h) => bare(h.name) === n || (Math.min(n.length, bare(h.name).length) >= 4 && (bare(h.name).includes(n) || n.includes(bare(h.name))))) : exact;
       const hit = best(named);
       return hit ? toCoin(hit) : null;
     },

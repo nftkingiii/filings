@@ -1,6 +1,7 @@
 import { day, fetchJson, HttpError, iso, type Ctx } from "./core.ts";
-import { archiveUrl, type Edgar } from "./edgar.ts";
+import { archiveUrl, type Edgar, type Issuer } from "./edgar.ts";
 import { createMarkets } from "./markets.ts";
+import { cryptoSignal, resembles } from "./resemble.ts";
 import { createTokens, splitAsset } from "./tokens.ts";
 
 interface Fact {
@@ -97,6 +98,10 @@ export interface Coin {
   names: string[];
   gecko: string;
   paprika: string;
+  /** name shown when the aggregator has renamed the asset */
+  display?: string;
+  /** the symbol alone is also a listed stock's, so only the name picks this coin */
+  nameOnly?: boolean;
 }
 export const COINS: Coin[] = [
   { symbol: "BTC", names: ["bitcoin"], gecko: "bitcoin", paprika: "btc-bitcoin" },
@@ -117,6 +122,10 @@ export const COINS: Coin[] = [
   { symbol: "XLM", names: ["stellar", "stellar lumens"], gecko: "stellar", paprika: "xlm-stellar" },
   { symbol: "DAI", names: ["dai"], gecko: "dai", paprika: "dai-dai" },
   { symbol: "UNI", names: ["uniswap"], gecko: "uniswap", paprika: "uni-uniswap" },
+  { symbol: "POL", names: ["polygon", "polygon network", "polygon ecosystem", "matic"], gecko: "polygon-ecosystem-token", paprika: "pol-polygon-ecosystem-token", display: "Polygon" },
+  { symbol: "TON", names: ["toncoin", "the open network", "open network", "ton"], gecko: "the-open-network", paprika: "toncoin-the-open-network", display: "Toncoin" },
+  { symbol: "VET", names: ["vechain"], gecko: "vechain", paprika: "vet-vechain", nameOnly: true },
+  { symbol: "RENDER", names: ["render", "render network"], gecko: "render-token", paprika: "rndr-render-token", nameOnly: true },
 ];
 
 export const EQUITY_WORDS = /\b(stock|shares?|inc|corp|corporation|company|equity|nyse|nasdaq)\b/i;
@@ -126,8 +135,18 @@ export function findCoin(raw: string): Coin | null {
   if (!s || EQUITY_WORDS.test(raw)) return null;
   const byName = COINS.find((c) => c.names.includes(s));
   if (byName) return byName;
-  const bySymbol = COINS.find((c) => c.symbol.toLowerCase() === s);
+  const bySymbol = COINS.find((c) => !c.nameOnly && c.symbol.toLowerCase() === s);
   return bySymbol ?? null;
+}
+
+export const SYMBOL_ALIASES: Record<string, string> = { MATIC: "POL", GRAM: "TON" };
+
+/** A table coin for "Name (SYM)": the name must be that coin's and the symbol must agree; with no name, the symbol. */
+export function tableCoin(name: string, symbols: string[]): Coin | null {
+  const syms = symbols.map((x) => SYMBOL_ALIASES[x] ?? x);
+  if (!name) return findCoin(syms[0] ?? "");
+  const c = findCoin(name);
+  return c && syms.includes(c.symbol) ? c : null;
 }
 
 export async function cryptoFinancials(ctx: Ctx, coin: Coin, input: string): Promise<Record<string, unknown>> {
@@ -147,7 +166,7 @@ export async function cryptoFinancials(ctx: Ctx, coin: Coin, input: string): Pro
   const asOf = gecko?.last_updated ?? paprika?.last_updated ?? iso(ctx.now());
   const price = gecko ? gecko.current_price : paprika.price;
   return {
-    asset: `${gecko?.name ?? coin.names[0]!.replace(/\b[a-z]/g, (c) => c.toUpperCase())} (${coin.symbol})`,
+    asset: `${coin.display ?? gecko?.name ?? coin.names[0]!.replace(/\b[a-z]/g, (c) => c.toUpperCase())} (${coin.symbol})`,
     asset_type: "crypto",
     query: input,
     market_cap_usd: Math.round(mcap),
@@ -167,35 +186,69 @@ const fmt = (n: number | null | undefined): string => (n == null ? "n/a" : n.toL
 export function createFinancials(ctx: Ctx, edgar: Edgar) {
   const markets = createMarkets(ctx);
   const tokens = createTokens(ctx);
-  const isSecTicker = (sym: string): Promise<boolean> => edgar.resolve(`(${sym})`).then(() => true, () => false);
+  /** the title, else a former name ("MicroStrategy" for Strategy Inc) */
+  async function nameFits(name: string, issuer: Issuer, symbol: string): Promise<boolean> {
+    if (resembles(name, [issuer.name], symbol)) return true;
+    const sub = await edgar.submissions(issuer.cik);
+    return resembles(name, (sub?.formerNames ?? []).map((f: any) => f.name), symbol);
+  }
+  async function secByTicker(name: string, symbol: string): Promise<{ issuer: Issuer | null; fits: boolean }> {
+    const issuer = await edgar.resolve(`(${symbol})`).catch((e) => {
+      if (e instanceof HttpError && e.code === "unknown_ticker") return null;
+      throw e;
+    });
+    return { issuer, fits: issuer != null && (await nameFits(name, issuer, symbol)) };
+  }
 
   return async function financials(assetRaw: string): Promise<Record<string, unknown>> {
     const input = assetRaw.trim();
     if (!input) throw new HttpError(400, "missing_asset");
-    const { name, symbol } = splitAsset(input);
+    const { name, symbols } = splitAsset(input);
 
-    // 1. the large-asset table, then any token whose bracketed symbol and name match
-    const coin = findCoin(input) ?? findCoin(symbol ?? "") ?? (symbol ? findCoin(name) : null);
+    // 1. the large-asset table: the whole input, or "Name (SYMBOL)" where name and symbol agree
+    const coin = symbols.length ? tableCoin(name, symbols) : findCoin(input);
     if (coin) return cryptoFinancials(ctx, coin, input);
-    if (symbol && !EQUITY_WORDS.test(name) && !(await isSecTicker(symbol))) {
-      const t = await tokens.bySymbol(symbol, name);
-      if (t) return cryptoFinancials(ctx, t, input);
-    }
-    // 2. a country or the world: total stock-market capitalisation
-    const market = await markets(input);
-    if (market) return market;
 
-    // 3. a US-listed company; a bare name that is no registrant may still be a token
-    let issuer;
-    try {
-      issuer = await edgar.resolve(input);
-    } catch (e) {
-      if (e instanceof HttpError && (e.code === "unknown_company" || e.code === "unknown_ticker")) {
-        const t = await tokens.byName(name || input);
-        if (t) return cryptoFinancials(ctx, t, input);
+    let issuer: Issuer;
+    if (symbols.length) {
+      // 2. "Name (SYMBOL)": the name decides between the SEC ticker and a token with that symbol
+      const listed = await secByTicker(name, symbols[0]!);
+      const crypto = cryptoSignal(name) && !EQUITY_WORDS.test(name);
+      if (crypto || (!listed.fits && !EQUITY_WORDS.test(name))) {
+        for (const sym of symbols) {
+          const t = await tokens.bySymbol(sym, name);
+          if (t) return cryptoFinancials(ctx, t, input);
+        }
       }
-      throw e;
+      if (listed.fits) issuer = listed.issuer!;
+      else {
+        // the ticker is someone else's: only a registrant whose name resembles the one asked may answer
+        const named = name ? await edgar.resolve(name).catch(() => null) : null;
+        if (!named || !(await nameFits(name, named, symbols[0]!))) {
+          throw new HttpError(404, "name_ticker_mismatch", {
+            asset: input,
+            ticker_belongs_to: listed.issuer?.name ?? null,
+            note: "No token or SEC registrant matches both the name and the symbol, so none is answered.",
+          });
+        }
+        issuer = named;
+      }
+    } else {
+      // 3. a country or the world: total stock-market capitalisation
+      const market = await markets(input);
+      if (market) return market;
+      // 4. a US-listed company; a bare name that is no registrant may still be a token
+      try {
+        issuer = await edgar.resolve(input);
+      } catch (e) {
+        if (e instanceof HttpError && (e.code === "unknown_company" || e.code === "unknown_ticker")) {
+          const t = await tokens.byName(name || input);
+          if (t) return cryptoFinancials(ctx, t, input);
+        }
+        throw e;
+      }
     }
+
     const facts = await edgar.facts(issuer.cik);
     if (!facts) throw new HttpError(404, "no_xbrl_financials", { company: issuer.name, cik: issuer.cik });
 
