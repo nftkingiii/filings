@@ -17,7 +17,7 @@ description: >
   no register holds is refused rather than guessed. Identity enrichment returns SIC industry, headquarters, CIK, tickers,
   state of incorporation, LEI and parents, plus the employee count Wikidata holds for the same LEI or SEC CIK (newest dated
   value, with its date); with no confident item or no value the count is null and the reason is given, never guessed. No API keys.
-base_url: https://34-9-78-236.sslip.io/filings
+base_url: https://filings.up.railway.app
 
 rate_limit_per_sec: 2
 cache_ttl_sec: 0
