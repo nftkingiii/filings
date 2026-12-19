@@ -88,7 +88,7 @@ export function createMarkets(ctx: Ctx) {
       metrics: [
         `market cap $${mcap.toLocaleString("en-US")} (end of ${row.year}, listed domestic companies, current US dollars, World Bank CM.MKT.LCAP.CD)`,
         traded
-          ? `estimated daily traded value $${daily!.toLocaleString("en-US")} (estimate: ${traded.year} annual stocks traded $${Math.round(traded.value).toLocaleString("en-US")} divided by ${TRADING_DAYS} trading days, World Bank CM.MKT.TRAD.CD)`
+          ? `average daily traded value $${daily!.toLocaleString("en-US")} (${traded.year} total of $${Math.round(traded.value).toLocaleString("en-US")} over ${TRADING_DAYS} trading days, World Bank CM.MKT.TRAD.CD)`
           : "daily traded value not available",
       ].join("; "),
       source: "World Bank CM.MKT.LCAP.CD",

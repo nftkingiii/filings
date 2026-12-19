@@ -76,6 +76,7 @@ interface Quote {
   time: number;
   volume: number | null;
   currency: string;
+  previousClose: number | null;
 }
 
 const yahooUrl = (t: string) => `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(t)}?range=1d&interval=1d`;
@@ -89,6 +90,7 @@ async function quote(ctx: Ctx, ticker: string): Promise<Quote | null> {
     time: Number(meta.regularMarketTime) * 1000,
     volume: typeof meta.regularMarketVolume === "number" ? meta.regularMarketVolume : null,
     currency: String(meta.currency ?? ""),
+    previousClose: typeof meta.chartPreviousClose === "number" && meta.chartPreviousClose > 0 ? meta.chartPreviousClose : null,
   };
 }
 
@@ -165,6 +167,9 @@ export async function cryptoFinancials(ctx: Ctx, coin: Coin, input: string): Pro
   const diff = other != null ? Math.round((Math.abs(mcap - other) / mcap) * 10000) / 100 : null;
   const asOf = gecko?.last_updated ?? paprika?.last_updated ?? iso(ctx.now());
   const price = gecko ? gecko.current_price : paprika.price;
+  const rawChange = gecko ? gecko.price_change_percentage_24h : paprika.percent_change_24h;
+  const change = typeof rawChange === "number" ? Math.round(rawChange * 100) / 100 : null;
+  const rank: number | null = gecko?.market_cap_rank ?? null;
   return {
     asset: `${coin.display ?? gecko?.name ?? coin.names[0]!.replace(/\b[a-z]/g, (c) => c.toUpperCase())} (${coin.symbol})`,
     asset_type: "crypto",
@@ -172,8 +177,18 @@ export async function cryptoFinancials(ctx: Ctx, coin: Coin, input: string): Pro
     market_cap_usd: Math.round(mcap),
     volume_24h_usd: Math.round(gecko ? gecko.total_volume : paprika.volume_24h),
     price_usd: price,
+    change_24h_pct: change,
+    market_cap_rank: rank,
     circulating_supply: gecko ? gecko.circulating_supply : null,
-    metrics: `price $${price}; circulating supply ${gecko?.circulating_supply ?? "n/a"} ${coin.symbol}; market cap rank ${gecko?.market_cap_rank ?? "n/a"}`,
+    metrics: [
+      rank != null ? `rank ${rank} by market cap` : null,
+      `price $${price}`,
+      change != null ? `24h change ${signed(change)}` : null,
+      typeof gecko?.fully_diluted_valuation === "number" ? `fully diluted valuation $${fmt(Math.round(gecko.fully_diluted_valuation))}` : null,
+      gecko?.circulating_supply != null ? `circulating supply ${fmt(Math.round(gecko.circulating_supply))} ${coin.symbol}` : null,
+    ]
+      .filter(Boolean)
+      .join("; "),
     source: gecko ? "coingecko" : "coinpaprika",
     cross_check_market_cap_usd: other != null ? Math.round(other) : null,
     cross_check_difference_pct: diff,
@@ -182,6 +197,7 @@ export async function cryptoFinancials(ctx: Ctx, coin: Coin, input: string): Pro
 }
 
 const fmt = (n: number | null | undefined): string => (n == null ? "n/a" : n.toLocaleString("en-US"));
+const signed = (pct: number): string => `${pct > 0 ? "+" : ""}${pct}%`;
 
 export function createFinancials(ctx: Ctx, edgar: Edgar) {
   const markets = createMarkets(ctx);
@@ -278,13 +294,15 @@ export function createFinancials(ctx: Ctx, edgar: Edgar) {
 
     const marketCap = Math.round(shares.shares * primary.q.price);
     const annual = revenue ?? income ?? eps;
+    const change = primary.q.previousClose != null ? Math.round((primary.q.price / primary.q.previousClose - 1) * 10000) / 100 : null;
     const metrics = [
+      `share price $${primary.q.price} (${primary.ticker})`,
+      change != null ? `change on the day ${signed(change)}` : null,
       revenue ? `revenue $${fmt(revenue.val)}` : null,
       income ? `net income $${fmt(income.val)}` : null,
       eps ? `diluted EPS $${eps.val}` : null,
       annual ? `fiscal year ${annual.fy ?? annual.end.slice(0, 4)} ending ${annual.end} (${annual.form}, accession ${annual.accn})` : null,
       `shares outstanding ${fmt(shares.shares)} as of ${shares.as_of} (${shares.source})`,
-      `price $${primary.q.price} (${primary.ticker})`,
     ]
       .filter(Boolean)
       .join("; ");
@@ -300,6 +318,7 @@ export function createFinancials(ctx: Ctx, edgar: Edgar) {
       market_cap_usd: marketCap,
       volume_24h_usd: primary.q.volume != null ? Math.round(primary.q.volume * primary.q.price) : null,
       price_usd: primary.q.price,
+      change_24h_pct: change,
       price_as_of: iso(primary.q.time),
       shares_outstanding: shares.shares,
       shares_as_of: shares.as_of,

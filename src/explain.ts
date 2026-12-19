@@ -8,6 +8,7 @@ const num = (v: unknown, max = 2): string => {
   const n = Number(v);
   return Number.isFinite(n) ? n.toLocaleString("en-US", { maximumFractionDigits: max }) : String(v);
 };
+const moved = (pct: unknown): string => `${Number(pct) >= 0 ? "up" : "down"} ${Math.abs(Number(pct))}%`;
 const usd = (v: unknown): string => {
   const n = Number(v);
   if (!Number.isFinite(n)) return String(v);
@@ -23,7 +24,7 @@ export function explain(path: string, b: Body): { answer: string; confidence: nu
       if (b.asset_type === "market") {
         const age = Number(b.data_age_years);
         return {
-          answer: `${b.asset} stock market capitalisation: ${usd(b.market_cap_usd)} (${num(b.market_cap_usd, 0)} USD) at end of ${b.data_year}, all listed domestic companies.${b.volume_24h_usd != null ? ` Estimated daily traded value about ${usd(b.volume_24h_usd)} (${b.annual_value_traded_year} annual total divided by 252).` : ""}`,
+          answer: `${b.asset === "World" ? "The world's stock markets have" : `${b.asset}'s stock market has`} a total market capitalisation of about ${usd(b.market_cap_usd)}${b.volume_24h_usd != null ? `, with about ${usd(b.volume_24h_usd)} traded on an average day in ${b.annual_value_traded_year}` : ""}. This is the value of all listed domestic companies at the end of ${b.data_year}, the latest figure the World Bank publishes.`,
           confidence: age <= 1 ? 0.9 : age === 2 ? 0.8 : age <= 4 ? 0.65 : 0.5,
           reason: `World Bank indicator CM.MKT.LCAP.CD, the most recent year with a figure for ${b.asset} (${b.data_year}, ${age} year${age === 1 ? "" : "s"} old); it is an annual end-of-year total, so it lags the live market, and confidence falls with the age of the figure.`,
         };
@@ -31,7 +32,7 @@ export function explain(path: string, b: Body): { answer: string; confidence: nu
       if (b.asset_type === "crypto") {
         const agree = b.cross_check_difference_pct != null && Number(b.cross_check_difference_pct) <= 2;
         return {
-          answer: `${b.asset} has a market capitalisation of ${usd(b.market_cap_usd)} and 24-hour trading volume of ${usd(b.volume_24h_usd)} (${b.as_of}).`,
+          answer: `${b.asset} has a market cap of about ${usd(b.market_cap_usd)} and traded about ${usd(b.volume_24h_usd)} in the last 24 hours. It trades at $${b.price_usd}${b.change_24h_pct != null ? ` (${moved(b.change_24h_pct)} over 24 hours)` : ""}${b.market_cap_rank != null ? `, ranked ${b.market_cap_rank} by market cap` : ""}. Read ${b.as_of} from ${b.source === "coingecko" ? "CoinGecko" : "CoinPaprika"}${b.cross_check_market_cap_usd != null ? `; CoinPaprika puts the market cap at ${usd(b.cross_check_market_cap_usd)}` : ""}.`,
           confidence: b.cross_check_market_cap_usd == null ? 0.85 : agree ? 0.95 : 0.88,
           reason: `Market cap from ${b.source}${b.cross_check_market_cap_usd != null ? `, cross-checked against a second aggregator ${num(b.cross_check_difference_pct)}% apart` : "; the second aggregator did not answer"}. Aggregators differ on which supply they count.`,
         };
@@ -42,7 +43,7 @@ export function explain(path: string, b: Body): { answer: string; confidence: nu
         b.eps_diluted != null ? `diluted EPS $${b.eps_diluted}` : null,
       ].filter(Boolean);
       return {
-        answer: `${b.asset} has a market capitalisation of ${usd(b.market_cap_usd)} (${num(b.shares_outstanding, 0)} shares outstanding at $${b.price_usd}). ${b.fiscal_year != null ? `Fiscal ${b.fiscal_year}, filed ${b.filed} on ${b.form}: ` : ""}${parts.join(", ") || "no annual income figures are tagged"} (accession ${b.accession_number ?? "n/a"}).`,
+        answer: `${b.asset} has a market cap of about ${usd(b.market_cap_usd)}${b.volume_24h_usd != null ? ` and traded about ${usd(b.volume_24h_usd)} in the latest session` : ""}. The share price is $${b.price_usd}${b.change_24h_pct != null ? ` (${moved(b.change_24h_pct)} on the day)` : ""} as of ${String(b.price_as_of).slice(0, 10)}, with ${num(b.shares_outstanding, 0)} shares outstanding.${parts.length ? ` Latest annual results${b.fiscal_year != null ? ` (fiscal ${b.fiscal_year} ${b.form})` : ""}: ${parts.join(", ")}.` : ""}`,
         confidence: b.revenue_usd != null && b.net_income_usd != null && b.eps_diluted != null ? 0.93 : 0.85,
         reason: `Fundamentals are the latest full fiscal year from SEC EDGAR XBRL company facts, taken from the filing that first reported it; shares outstanding are the cover-page figure dated ${b.shares_as_of}; market cap is those shares times the latest trading price (${b.price_as_of}). The price source is a public quote feed, so market cap is only as fresh as that quote.`,
       };

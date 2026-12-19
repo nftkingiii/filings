@@ -427,8 +427,8 @@ test("financials: a country is a market, never an ambiguous company search", asy
   assert.equal(j.volume_24h_usd, Math.round((j.annual_value_traded_usd as number) / 252));
   assert.equal(j.volume_is_estimate, true);
   assert.match(String(j.metrics), /^market cap \$[\d,]+ \(end of 2025/);
-  assert.match(String(j.metrics), /estimated daily traded value .*estimate: 2025 annual/);
-  assert.match(String(j.answer), /^Japan stock market capitalisation: \$\d+\.\d\d trillion .*end of 2025/);
+  assert.match(String(j.metrics), /average daily traded value .*2025 total of/);
+  assert.match(String(j.answer), /^Japan's stock market has a total market capitalisation of about \$\d+\.\d\d trillion.*end of 2025/);
   assert.ok((j.market_cap_usd as number) > 5e12 && (j.market_cap_usd as number) < 1e13);
   assert.equal(j.error, undefined);
   const q = (await replay("financials market Qatar")).r.body;
