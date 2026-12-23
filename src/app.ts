@@ -7,6 +7,7 @@ import { createIdentity } from "./identity.ts";
 import { createRegistry } from "./registry.ts";
 import { createWikidata, createWikidataCompany } from "./wikidata.ts";
 import { createEnrich, createVendor } from "./vendor.ts";
+import { createVies } from "./vies.ts";
 
 export const defaultCtx = (): Ctx => ({
   fetch: (url, init) => fetch(url, init),
@@ -17,7 +18,7 @@ export const defaultCtx = (): Ctx => ({
 
 const SOFT_FINANCIALS = new Set([
   "unknown_company", "unknown_ticker", "name_ticker_mismatch", "no_market_data", "no_xbrl_financials", "no_current_shares_outstanding",
-  "not_listed", "price_unavailable", "stale_price", "share_classes_priced_differently", "ambiguous_company",
+  "not_listed", "adr_ratio_unknown", "price_unavailable", "stale_price", "share_classes_priced_differently", "ambiguous_company",
 ]);
 const RETRY = new Set(["source_unreachable", "sec_unavailable", "gleif_unavailable"]);
 
@@ -28,7 +29,7 @@ export function createApp(ctx: Ctx = defaultCtx()) {
   const filings = createFilings(ctx, edgar, registry);
   const wikidata = createWikidataCompany(ctx);
   const profile = createIdentity(ctx, edgar, registry, wikidata);
-  const vendor = createVendor(profile);
+  const vendor = createVendor(profile, createVies(ctx));
   const enrich = createEnrich(profile, createWikidata(ctx), wikidata);
   const p = (q: URLSearchParams, k: string): string => q.get(k) ?? "";
 

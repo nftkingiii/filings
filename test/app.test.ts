@@ -302,12 +302,12 @@ test("vendor: no tax id checks the registration only; a LEI is accepted as the i
   assert.equal(l.r.body.tax_id_matched_on, "LEI");
 });
 
-test("vendor: a VAT number no consulted register holds is refused, never called valid or invalid", async () => {
+test("vendor: a VAT number VIES holds under another company's name is not valid for this vendor", async () => {
   const { r } = await replay("vendor EU VAT not verifiable");
   assert.equal(r.status, 200);
-  assert.equal(r.body.valid, false); // nothing consulted can confirm it, so it is never called valid
-  assert.equal(r.body.tax_id_checked, false);
-  assert.match(String(r.body.invalid_because), /could not be verified/);
+  assert.equal(r.body.valid, false); // VIES names a different company as the holder of this Irish number
+  assert.equal(r.body.tax_id_checked, true);
+  assert.match(String(r.body.invalid_because), /APPLE DISTRIBUTION INTERNATIONAL LTD/);
 });
 
 test("vendor: a retired GLEIF entity is not valid; ambiguous and unknown vendors are refused", async () => {
@@ -321,7 +321,7 @@ test("vendor: a retired GLEIF entity is not valid; ambiguous and unknown vendors
   const u = await replay("vendor unknown");
   assert.equal(u.r.status, 200);
   assert.equal(u.r.body.found, false);
-  assert.equal(u.r.body.valid, false);
+  assert.equal(u.r.body.valid, null); // nothing is known about it: not claimed invalid either
   assert.equal(u.r.body.registered_name, null);
   const nv = await replay("vendor not in any register");
   assert.equal(nv.r.body.found, false);
@@ -513,6 +513,115 @@ test("filings: a company that is not an SEC registrant gets zero filings and a p
   assert.deepEqual(r.body.filings, []);
   assert.match(String(r.body.note), /not an SEC registrant/);
   assert.match(String(r.body.answer), /Could not establish SEC filings for "NEXT PLC"/);
+});
+
+// ---- legal forms and VAT numbers ----
+
+import { formOf, nameSpellings, sameCompany } from "../src/core.ts";
+import { splitVat } from "../src/vies.ts";
+
+test("names: legal-form spellings are equal, different forms and different companies are not", () => {
+  for (const [a, b] of [["Siemens AG", "Siemens Aktiengesellschaft"], ["Acme Ltd", "ACME LIMITED"], ["Acme Inc.", "Acme Incorporated"], ["Acme Corp", "Acme Corporation"], ["Foo GmbH", "Foo Gesellschaft mit beschränkter Haftung"], ["Foo SpA", "Foo Società per Azioni"], ["Foo NV", "Foo Naamloze Vennootschap"], ["Foo KK", "Foo Kabushiki Kaisha"], ["Tesco", "TESCO PLC"], ["Tesco Public Limited Company", "Tesco plc"]] as [string, string][]) {
+    assert.ok(sameCompany(a, b), `${a} = ${b}`);
+  }
+  for (const [a, b] of [["Siemens AG", "Siemens Energy AG"], ["Siemens AG", "Siemens plc"], ["Siemens AG", "Siemens SE"], ["Acme Ltd", "Acme Inc"], ["Apple Inc", "Apple Hospitality REIT Inc"]] as [string, string][]) {
+    assert.ok(!sameCompany(a, b), `${a} != ${b}`);
+  }
+  assert.equal(formOf("Siemens Aktiengesellschaft"), "ag");
+  assert.ok(nameSpellings("Siemens AG").includes("Siemens Aktiengesellschaft"));
+  assert.deepEqual(splitVat("DE 143.454.214"), { country: "DE", number: "143454214" });
+  assert.deepEqual(splitVat("143454214"), { country: null, number: "143454214" });
+});
+
+test("registry: Siemens AG finds Siemens Aktiengesellschaft, but not Siemens Energy AG's record for Siemens AG", async () => {
+  const a = await replay("registry Siemens AG abbreviation of Aktiengesellschaft");
+  assert.equal(a.r.status, 200);
+  assert.equal(a.r.body.found, true);
+  assert.equal(a.r.body.legal_name, "Siemens Aktiengesellschaft");
+  assert.equal(a.r.body.active, true);
+  assert.deepEqual(a.misses, []);
+  const e = await replay("registry Siemens Energy AG is a different company");
+  assert.equal(e.r.body.legal_name, "Siemens Energy AG");
+  assert.notEqual(e.r.body.lei, a.r.body.lei);
+  assert.equal((await replay("registry SAP SE Germany")).r.body.legal_name, "SAP SE");
+});
+
+test("registry: a company registered elsewhere than asked is answered with the mismatch said plainly", async () => {
+  const { r } = await replay("registry company registered outside the asked jurisdiction (Tesla Delaware)");
+  assert.equal(r.body.found, true);
+  assert.equal(r.body.legal_name, "TESLA, INC.");
+  assert.match(String(r.body.jurisdiction_note), /asked for US-DE but the record is registered in US-TX/);
+  assert.ok((r.body.confidence as number) < 0.9);
+});
+
+test("registry: a native-script legal name is found through GLEIF other names, and accents or an omitted legal form do not hide a match", async () => {
+  const t = (await replay("registry native-script legal name found through other names (Toyota)")).r.body;
+  assert.equal(t.found, true);
+  assert.equal(t.lei, "5493006W3QUS5LMH6R84");
+  const l = (await replay("registry accents and a legal form the register omits (LVMH SE)")).r.body;
+  assert.equal(l.found, true);
+  assert.match(String(l.legal_name), /^LVMH MOET HENNESSY LOUIS VUITTON/);
+});
+
+test("identity: a domain whose only exact Wikidata website hit is a subsidiary resolves to the parent, never the subsidiary", async () => {
+  const m = (await replay("identity domain whose first Wikidata hit is a subsidiary (microsoft.com)")).r.body;
+  assert.equal(m.found, true);
+  assert.match(String(m.company), /MICROSOFT/i);
+  assert.notEqual(m.company, "BigPark");
+  const t = (await replay("identity domain of a foreign filer (toyota.co.jp)")).r.body;
+  assert.match(String(t.company), /TOYOTA/i);
+  assert.notEqual(t.company, "WiLL");
+});
+
+test("financials: a 20-F filer's ADR is never multiplied by the ordinary share count", async () => {
+  const { r } = await replay("financials ADR filer gets no invented market cap (Toyota)");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.found, false);
+  assert.equal(r.body.reason_code, "adr_ratio_unknown");
+  assert.equal(r.body.market_cap_usd, null);
+});
+
+import { brandOf, plausible } from "../src/identity.ts";
+test("identity: brand and plausibility helpers", () => {
+  assert.equal(brandOf("www.toyota.co.jp"), "toyota");
+  assert.equal(brandOf("atlascopcogroup.com"), "atlascopcogroup");
+  assert.ok(plausible("Stripe", "stripe") && plausible("Atlas Copco", "atlascopcogroup") && plausible("Toyota Motor Corporation", "toyota"));
+  assert.ok(!plausible("BigPark", "microsoft") && !plausible("WiLL", "toyota"));
+});
+
+test("vendor: a German VAT number is checked in VIES; active is valid, inactive is not valid", async () => {
+  const ok = (await replay("vendor SAP SE with a valid German VAT number")).r;
+  assert.equal(ok.body.valid, true);
+  assert.equal(ok.body.tax_id_matched_on, "EU VIES VAT register");
+  assert.match(String(ok.body.answer), /^Valid: .*VIES/);
+  const bad = (await replay("vendor SAP SE with an inactive German VAT number")).r;
+  assert.equal(bad.body.valid, false);
+  assert.equal(bad.body.tax_id_checked, true);
+  assert.match(String(bad.body.answer), /^Not valid/);
+  const s = (await replay("vendor Siemens AG with a valid German VAT number")).r;
+  assert.equal(s.body.valid, true);
+});
+
+test("vendor: a tax id that cannot be checked leaves valid unknown, and the answer never says not valid", async () => {
+  for (const name of ["vendor SAP SE with a UK VAT number cannot be checked"]) {
+    const { r } = await replay(name);
+    assert.equal(r.status, 200, name);
+    assert.equal(r.body.valid, null, name);
+    assert.equal(r.body.tax_id_checked, false, name);
+    assert.ok(r.body.registered_name, name);
+    assert.match(String(r.body.answer), /^Undetermined, not invalid/, name);
+    assert.doesNotMatch(String(r.body.answer), /^Not valid/, name);
+  }
+});
+
+test("vendor: when VIES is down the result is unknown, not invalid", async () => {
+  const s = recorded.find((x) => x.name === "vendor SAP SE with a valid German VAT number")!;
+  const entries = Object.fromEntries(Object.entries(s.entries).filter(([k]) => !k.includes("ec.europa.eu")));
+  const { fetch } = replayFetch(entries);
+  const r = await createApp(ctxFor(fetch, s.now))("/vendor-verify", new URLSearchParams(s.query));
+  assert.equal(r.status, 200);
+  assert.equal(r.body.valid, null);
+  assert.match(String(r.body.tax_id_unchecked_because), /VIES/);
 });
 
 // ---- FINANCIAL_DATA_GENERAL: tokens, markets and "Name (TICKER)" ----

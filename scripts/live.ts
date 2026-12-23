@@ -76,11 +76,24 @@ const SCENARIOS: { name: string; path: string; query: Record<string, string> }[]
   { name: "registry French company from the national register", path: "/registry", query: { company: "CHAMAND PIERRE PLOMBERIE", jurisdiction: "France" } },
   { name: "registry fund with jurisdiction in brackets", path: "/registry", query: { company: "NB Secondary Opportunities Offshore EU Fund VI-Euro SCSp (Luxembourg)" } },
   { name: "filings NEXT PLC is not an SEC registrant", path: "/filings", query: { entity: "NEXT PLC", period: "2024" } },
+  { name: "registry Siemens AG abbreviation of Aktiengesellschaft", path: "/registry", query: { company: "Siemens AG", jurisdiction: "Germany" } },
+  { name: "registry Siemens Energy AG is a different company", path: "/registry", query: { company: "Siemens Energy AG", jurisdiction: "Germany" } },
+  { name: "registry SAP SE Germany", path: "/registry", query: { company: "SAP SE", jurisdiction: "Germany" } },
+  { name: "vendor SAP SE with a valid German VAT number", path: "/vendor-verify", query: { vendor: "SAP SE", vat_number: "DE143454214" } },
+  { name: "vendor SAP SE with an inactive German VAT number", path: "/vendor-verify", query: { vendor: "SAP SE", vat_number: "DE123456789" } },
+  { name: "vendor SAP SE with a UK VAT number cannot be checked", path: "/vendor-verify", query: { vendor: "SAP SE", vat_number: "GB123456789" } },
+  { name: "vendor Siemens AG with a valid German VAT number", path: "/vendor-verify", query: { vendor: "Siemens AG", vat_number: "DE129274202" } },
+  { name: "registry company registered outside the asked jurisdiction (Tesla Delaware)", path: "/registry", query: { company: "Tesla, Inc.", jurisdiction: "Delaware" } },
+  { name: "registry native-script legal name found through other names (Toyota)", path: "/registry", query: { company: "Toyota Motor Corporation", jurisdiction: "Japan" } },
+  { name: "registry accents and a legal form the register omits (LVMH SE)", path: "/registry", query: { company: "LVMH Moët Hennessy Louis Vuitton SE", jurisdiction: "France" } },
+  { name: "identity domain whose first Wikidata hit is a subsidiary (microsoft.com)", path: "/identity", query: { company: "microsoft.com" } },
+  { name: "identity domain of a foreign filer (toyota.co.jp)", path: "/identity", query: { company: "toyota.co.jp" } },
+  { name: "financials ADR filer gets no invented market cap (Toyota)", path: "/financials", query: { asset: "Toyota" } },
   { name: "vendor not in any register", path: "/vendor-verify", query: { vendor: "Quuxbarbaz Holdings Intergalactic", vat_number: "GB123456789" } },
   { name: "identity unknown", path: "/identity", query: { company: "Quuxbarbaz Holdings Intergalactic" } },
 ];
 
-const KEEP_NAMES = /apple|alphabet|microsoft|berkshire|tesla|quux|goldman|nvidia|plug power|vermilion/i;
+const KEEP_NAMES = /sap se|siemens|toyota|lvmh|tesla|apple|alphabet|microsoft|berkshire|tesla|quux|goldman|nvidia|plug power|vermilion/i;
 const FACT_TAGS = new Set([
   "Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet",
   "RevenuesNetOfInterestExpense", "NetIncomeLoss", "ProfitLoss", "EarningsPerShareDiluted", "EarningsPerShareBasic", "EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding",

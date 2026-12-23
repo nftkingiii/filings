@@ -1,4 +1,4 @@
-import { coreName, EDGAR_UA, fetchJson, HttpError, normName, TtlCache, type Ctx } from "./core.ts";
+import { coreName, EDGAR_UA, fetchJson, HttpError, normName, TtlCache, type Ctx, sameCompany, nameSpellings } from "./core.ts";
 
 export interface Issuer {
   cik: number;
@@ -114,7 +114,7 @@ export function createEdgar(ctx: Ctx) {
     const complete = normName(name) !== core;
     const tiers: [number[], Issuer["matched_by"]][] = [
       [pick((r) => normName(r.title) === full), "name"],
-      [pick((r) => coreName(r.title) === core), "name"],
+      [pick((r) => sameCompany(r.title, name)), "name"],
     ];
     if (!complete) tiers.push([pick((r) => (coreName(r.title) + " ").startsWith(core + " ")), "name prefix"]);
     for (const [ciks, how] of tiers) {

@@ -1,4 +1,5 @@
-import { HttpError } from "./core.ts";
+import { HttpError, sameCompany } from "./core.ts";
+import { splitVat, vatPrefixOfCountry, type ViesFn } from "./vies.ts";
 import type { IdentityFn } from "./identity.ts";
 import { hostOf, type HeadcountFn, type WdCompany, type WdCompanyFn } from "./wikidata.ts";
 
@@ -17,7 +18,7 @@ function taxIdForms(raw: string): { all: Set<string>; ein: string | null } {
 }
 
 /** VENDOR_VERIFY_GENERAL: is this vendor a live registered entity, and does the tax id it gave belong to it. */
-export function createVendor(profile: IdentityFn) {
+export function createVendor(profile: IdentityFn, vies?: ViesFn) {
   return async function vendor(vendorRaw: string, vatRaw: string): Promise<Body> {
     const name = vendorRaw.trim();
     if (!name) throw new HttpError(400, "missing_vendor");
@@ -26,12 +27,12 @@ export function createVendor(profile: IdentityFn) {
     const g = p.gleif;
     const vat = vatRaw.trim();
     if (!e && !g) {
-      // no register consulted holds this vendor: it cannot be called valid, and nothing is invented about it
+      // no register consulted holds this vendor: it is not called valid, and nothing is invented about it
       return {
         found: false,
         vendor: name,
         vat_number: vat,
-        valid: false,
+        valid: null,
         registered_name: null,
         registered_address: null,
         tax_id_checked: false,
@@ -50,6 +51,10 @@ export function createVendor(profile: IdentityFn) {
     let taxIdChecked = false;
     let taxIdMatch: string | null = null;
     let taxIdNote: string | null = null;
+    let unchecked: string | null = null; // why the tax id could not be checked at all
+    let viesSeen = false;
+    let viesName: string | null = null;
+    let viesMismatch: string | null = null;
     if (vat) {
       const forms = taxIdForms(vat);
       const hit = held.find((h) => forms.all.has(compact(h.value)));
@@ -61,17 +66,53 @@ export function createVendor(profile: IdentityFn) {
         taxIdChecked = true;
         taxIdNote = "the number is a US employer identification number and differs from the one the SEC holds for this registrant";
       } else {
-        taxIdNote = "the tax id could not be verified: SEC EDGAR holds only the US employer identification number and GLEIF only the national registration number and LEI, this number is neither, and no VAT register is consulted";
+        // an EU VAT number is checked in the Commission's VIES register; the country comes from its prefix, else from the registry record
+        const sv = splitVat(vat);
+        const country = sv.country ?? vatPrefixOfCountry(String(g?.jurisdiction ?? "").slice(0, 2));
+        if (vies && country && country !== "GB") {
+          const num = sv.country ? sv.number : sv.number;
+          const v = await vies(country, num);
+          viesSeen = true;
+          if (v.status === "valid") {
+            taxIdChecked = true;
+            taxIdMatch = "EU VIES VAT register";
+            viesName = v.name;
+            const entityCountry = vatPrefixOfCountry(String(g?.jurisdiction ?? "").slice(0, 2));
+            if (!v.name && entityCountry !== country) {
+              // an active number whose holder VIES does not name, in another country than the entity: it cannot be tied to this entity
+              taxIdChecked = false;
+              taxIdMatch = null;
+              unchecked = `VIES shows ${country}${num} as an active VAT number but does not publish who holds it, and the entity is registered in ${g?.jurisdiction ?? "an unknown jurisdiction"}, not in ${country}, so the number cannot be tied to it`;
+            }
+            if (v.name && !sameCompany(v.name, String(g?.legal_name ?? e?.name ?? name)) && !sameCompany(v.name, name)) {
+              viesMismatch = `VIES holds the number under the name "${v.name}", which is not "${g?.legal_name ?? e?.name}"`;
+              taxIdMatch = null;
+              taxIdNote = viesMismatch;
+            }
+          } else if (v.status === "invalid") {
+            taxIdChecked = true;
+            taxIdNote = v.why;
+          } else {
+            unchecked = v.why;
+          }
+        } else if (sv.country === "GB" || country === "GB") {
+          unchecked = "UK VAT numbers can only be checked through HMRC's API, which needs a registered application token this service does not hold";
+        } else {
+          unchecked = "this number is not a US employer identification number, an LEI or a registration number held by SEC EDGAR or GLEIF, and it has no EU VAT country prefix to check in VIES";
+        }
       }
     }
 
     const entityActive = g ? g.active === true : true;
     // valid means confirmed: a tax id nothing consulted could check is reported as not confirmed
     const matchOk = !vat || taxIdMatch != null;
-    const valid = entityActive && matchOk;
+    // valid is true when the registration is live and the tax id is confirmed, false when the entity is inactive or the tax id
+    // was checked and is wrong, and null (unknown) when the tax id could not be checked: "could not check" is never "not valid".
+    const undetermined = entityActive && vat !== "" && !matchOk && taxIdNote == null && unchecked != null;
+    const valid: boolean | null = !entityActive ? false : undetermined ? null : matchOk;
     const why: string[] = [];
     if (!entityActive) why.push(`GLEIF lists the entity as ${String(g!.entity_status).toLowerCase()}${g!.dissolution_reason ? ` (${String(g!.dissolution_reason).toLowerCase()})` : ""}`);
-    if (vat && !matchOk) why.push(taxIdNote ?? "the tax id does not match");
+    if (vat && !matchOk && taxIdNote) why.push(taxIdNote);
 
     return {
       vendor: name,
@@ -89,6 +130,9 @@ export function createVendor(profile: IdentityFn) {
       cik: e?.cik ?? null,
       tickers: e?.tickers.join(", ") ?? null,
       invalid_because: why.length ? why.join("; ") : null,
+      tax_id_unchecked_because: undetermined ? unchecked : null,
+      vies_checked: viesSeen,
+      vies_registered_name: viesName,
       gleif_note: p.gleif_note,
       source_url: g?.source_url ?? (e ? `https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=${e.cik}` : null),
       as_of: (g?.as_of as string | undefined) ?? null,
@@ -155,7 +199,7 @@ export function createEnrich(profile: IdentityFn, headcount: HeadcountFn, wikida
 
     const hq = e?.business_address ?? ((g?.headquarters_address as string | null | undefined) || null) ?? w?.headquarters ?? null;
     const website = e?.website ? (hostOf(e.website) ?? e.website) : null;
-    const domain = website ?? w?.domain ?? p.domain ?? null;
+    const domain = website ?? (p.domain && w?.matched_by.startsWith("official website") ? p.domain : null) ?? w?.domain ?? p.domain ?? null;
     return {
       found: true,
       company: (g?.legal_name as string | undefined) ?? e?.name ?? w?.label ?? input,

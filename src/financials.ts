@@ -269,9 +269,12 @@ export function createFinancials(ctx: Ctx, edgar: Edgar) {
     if (!facts) throw new HttpError(404, "no_xbrl_financials", { company: issuer.name, cik: issuer.cik });
 
     const shares = sharesOutstanding(facts, ctx.now());
-    const revenue = latestAnnual(facts, REVENUE_TAGS, "USD");
-    const income = latestAnnual(facts, ["NetIncomeLoss", "ProfitLoss"], "USD");
-    const eps = latestAnnual(facts, ["EarningsPerShareDiluted", "EarningsPerShareBasic"], "USD/shares");
+    // annual results older than two years are stale (a filer that stopped using US-GAAP tags leaves its last old year): left out, not shown as "latest"
+    const cutoff = new Date(ctx.now() - 2 * 365 * 86400_000).toISOString().slice(0, 10);
+    const recent = <T extends { end: string }>(a: T | null): T | null => (a && a.end >= cutoff ? a : null);
+    const revenue = recent(latestAnnual(facts, REVENUE_TAGS, "USD"));
+    const income = recent(latestAnnual(facts, ["NetIncomeLoss", "ProfitLoss"], "USD"));
+    const eps = recent(latestAnnual(facts, ["EarningsPerShareDiluted", "EarningsPerShareBasic"], "USD/shares"));
     if (!shares) throw new HttpError(422, "no_current_shares_outstanding", { company: facts.entityName ?? issuer.name, cik: issuer.cik, note: "No share count dated within the last 400 days is tagged in its XBRL filings, so market cap is not guessed." });
     if (!issuer.tickers.length) throw new HttpError(422, "not_listed", { company: facts.entityName ?? issuer.name, cik: issuer.cik });
 
@@ -292,6 +295,17 @@ export function createFinancials(ctx: Ctx, edgar: Edgar) {
       }
     }
 
+    // A foreign private issuer (20-F filer) is listed in the US through ADRs, each worth a fixed number of ordinary shares that no SEC
+    // data states; ordinary shares times an ADR price can be off by the ratio (Toyota's ADR is 10 shares), so no market cap is given.
+    const sub = await edgar.submissions(issuer.cik).catch(() => null);
+    const forms: string[] = sub?.filings?.recent?.form ?? [];
+    if (forms.slice(0, 200).some((f) => /^20-F/.test(f)) && !forms.slice(0, 200).some((f) => /^10-K/.test(f))) {
+      throw new HttpError(422, "adr_ratio_unknown", {
+        company: facts.entityName ?? issuer.name,
+        cik: issuer.cik,
+        note: `${facts.entityName ?? issuer.name} reports on Form 20-F, so its US ticker is most likely an ADR worth a fixed number of ordinary shares; SEC data gives the ordinary share count but not that ratio, so market capitalisation is not computed (ADR price $${primary.q.price}, ${shares.shares} ordinary shares reported)`,
+      });
+    }
     const marketCap = Math.round(shares.shares * primary.q.price);
     const annual = revenue ?? income ?? eps;
     const change = primary.q.previousClose != null ? Math.round((primary.q.price / primary.q.previousClose - 1) * 10000) / 100 : null;

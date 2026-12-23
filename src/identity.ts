@@ -1,4 +1,4 @@
-import { coreName, HttpError, normName, type Ctx } from "./core.ts";
+import { coreName, HttpError, normName, type Ctx, sameCompany, nameSpellings } from "./core.ts";
 import type { Edgar } from "./edgar.ts";
 import { US_STATE_CODES, type createRegistry } from "./registry.ts";
 import { hostOf, type WdCompany, type WdCompanyFn } from "./wikidata.ts";
@@ -52,6 +52,21 @@ function edgarAddress(a: any): string | null {
 }
 
 /** "ticker AAPL", "AAPL", "Apple" -> one SEC registrant joined to its GLEIF record; each side is only used when it pins to one entity. */
+/** The brand a web host stands for: "www.toyota.co.jp" -> "toyota". */
+export function brandOf(host: string): string {
+  const parts = host.toLowerCase().replace(/^www\./, "").split(".");
+  if (parts.length > 1) parts.pop();
+  if (parts.length > 1 && ["co", "com", "org", "net", "gov", "ac", "ne", "or", "edu"].includes(parts[parts.length - 1]!)) parts.pop();
+  return parts[parts.length - 1] ?? host;
+}
+const squash = (s: string): string => normName(s).replace(/[^a-z0-9]/g, "");
+/** An entity's name and a domain's brand refer to the same thing when one contains the other ("Stripe" / "stripe", "Atlas Copco" / "atlascopcogroup"). */
+export function plausible(label: string, brand: string): boolean {
+  const l = squash(label);
+  const b = squash(brand);
+  return l.length >= 3 && b.length >= 3 && (l.includes(b) || b.includes(l));
+}
+
 export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry, wikidata?: WdCompanyFn) {
   async function edgarSide(input: string): Promise<(EdgarSide & { alternatives: string[] }) | null> {
     let issuer;
@@ -153,7 +168,13 @@ export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry, wikid
 
     if (host && wikidata) {
       searched.push(`Wikidata items whose official website (P856) is ${host}`);
+      const brand = brandOf(host);
       let w = await wikidata.domain(host);
+      if (w.company && !plausible(w.company.label, brand)) {
+        // a subsidiary or product page can carry the parent's site as its own: its name must resemble the domain's
+        notes.push(`the Wikidata item that lists ${host} as its website, "${w.company.label}", does not resemble the domain's name, so it is not used`);
+        w = { company: null, note: null };
+      }
       if (w.company) {
         out.wd = w.company;
         out.alternatives = w.company.alternatives;
@@ -168,6 +189,7 @@ export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry, wikid
           for (let k = words.length - 1; k >= Math.min(2, words.length); k--) variants.push(words.slice(0, k).join(" "));
         }
         const deadline = performance.now() + 20_000; // a slow Wikidata must not hold the answer past the caller's patience
+        variants.push(brand.charAt(0).toUpperCase() + brand.slice(1)); // last resort: the brand in the domain
         for (const n of [...new Set(variants)]) {
           if (performance.now() > deadline) {
             notes.push("the search of Wikidata by the site's own name was stopped after 20 seconds");
@@ -175,7 +197,7 @@ export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry, wikid
           }
           searched.push(`Wikidata item labelled "${n}"`);
           const byName = await wikidata.name(n, false);
-          if (byName.company) {
+          if (byName.company && plausible(byName.company.label, brand)) {
             out.wd = { ...byName.company, matched_by: `the site's own name "${n}", then the exact Wikidata label` };
             out.alternatives = byName.company.alternatives;
             if (byName.company.domain && byName.company.domain !== host) notes.push(`its Wikidata official website is ${byName.company.domain}, not ${host}`);
@@ -186,7 +208,6 @@ export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry, wikid
       if (out.wd) await joinFromWikidata(out.wd);
       if (!out.wd) {
         // the registries by the bare brand in the domain, only when it equals a registered name exactly
-        const brand = host.split(".")[0]!;
         searched.push(`SEC EDGAR and GLEIF for the name "${brand}"`);
         const e = await edgarSide(brand);
         if (e && coreName(e.name) === coreName(brand)) out.edgar = e;

@@ -1,4 +1,4 @@
-import { coreName, fetchJson, HttpError, normName, type Ctx } from "./core.ts";
+import { coreName, fetchJson, HttpError, normName, type Ctx, sameCompany, nameSpellings } from "./core.ts";
 import { createFrance, type FrCompany } from "./fr.ts";
 
 const GLEIF = "https://api.gleif.org/api/v1/lei-records";
@@ -129,11 +129,11 @@ export function createRegistry(ctx: Ctx) {
     return { lei: j.data.id, name: j.data.attributes.entity.legalName.name };
   }
 
-  async function search(name: string, where: Where): Promise<{ recs: Rec[]; total: number }> {
+  async function search(name: string, where: Where, key = "filter[entity.legalName]"): Promise<{ recs: Rec[]; total: number }> {
     const recs: Rec[] = [];
     let total = 0;
     for (let page = 1; page <= 3; page++) {
-      const q = new URLSearchParams({ "filter[entity.legalName]": name, "page[size]": "50", "page[number]": String(page) });
+      const q = new URLSearchParams({ [key]: name, "page[size]": "50", "page[number]": String(page) });
       if (where.jurisdiction) q.set("filter[entity.jurisdiction]", where.jurisdiction);
       else if (where.country) q.set("filter[entity.legalAddress.country]", where.country);
       const j = await gleif(`${GLEIF}?${q}`);
@@ -145,7 +145,7 @@ export function createRegistry(ctx: Ctx) {
     return { recs, total };
   }
 
-  const describe = (r: Rec) => `${r.name} (LEI ${r.lei}, ${r.jurisdiction || r.country}, ${r.entity_status === "ACTIVE" ? "active" : r.entity_status.toLowerCase()}, LEI ${r.lei_status.toLowerCase()})`;
+  const describe = (r: Rec) => `${r.name} (LEI ${r.lei}, ${r.jurisdiction || r.country}, ${r.entity_status === "ACTIVE" ? "active" : (r.entity_status || "status unknown").toLowerCase()}, LEI ${r.lei_status.toLowerCase()})`;
 
   const france = createFrance(ctx);
   const notFound = (input: string, where: Where, searched: string[], extra: Record<string, unknown> = {}): Record<string, unknown> => ({
@@ -194,12 +194,37 @@ export function createRegistry(ctx: Ctx) {
       matched = "lei";
     } else {
       searched.push(`GLEIF legal-name search${where.label ? ` in ${where.label}` : " worldwide"}`);
-      const { recs, total } = await search(input, where);
+      // GLEIF matches the registered spelling ("Siemens Aktiengesellschaft"), so the other spellings of the legal form are tried
+      // until one yields a record whose name is the same company's; a different company's name never counts.
+      let { recs, total } = await search(input, where);
       const full = normName(input);
-      const core = coreName(input);
+      const namesOf = (r: Rec): string[] => [r.name, ...r.other_names];
+      const hasHit = (rs: Rec[]): boolean => rs.some((r) => namesOf(r).some((n) => normName(n) === full || sameCompany(n, input)) || (r.registered_as ?? "").toLowerCase() === input.toLowerCase());
+      if (!hasHit(recs)) {
+        for (const alt of nameSpellings(input).filter((n) => n !== input).slice(0, 3)) {
+          searched.push(`GLEIF legal-name search for "${alt}"`);
+          const more = await search(alt, where);
+          recs = [...recs, ...more.recs.filter((m) => !recs.some((r) => r.lei === m.lei))];
+          total = Math.max(total, more.total);
+          if (hasHit(recs)) break;
+        }
+      }
+      if (!hasHit(recs)) {
+        // a company registered under a native-script name is found through the other names GLEIF holds (transliterations, English names)
+        searched.push(`GLEIF full-text search (legal and other names) for "${input}"`);
+        const ft = await search(input, where, "filter[fulltext]").catch(() => ({ recs: [] as Rec[], total: 0 }));
+        recs = [...recs, ...ft.recs.filter((m) => !recs.some((r) => r.lei === m.lei))];
+        total = Math.max(total, ft.total);
+      }
+      if (!hasHit(recs) && (where.country || where.jurisdiction)) {
+        // the company may be registered elsewhere than the caller thinks: look worldwide, and say so if it is found there
+        searched.push(`GLEIF legal-name search worldwide, in case it is registered outside ${where.label}`);
+        const any = await search(input, { country: null, jurisdiction: null, label: "" }).catch(() => ({ recs: [] as Rec[], total: 0 }));
+        recs = [...recs, ...any.recs.filter((m) => !recs.some((r) => r.lei === m.lei))];
+      }
       const byRegId = recs.filter((r) => r.registered_as && r.registered_as.toLowerCase() === input.toLowerCase());
-      const exact = recs.filter((r) => normName(r.name) === full);
-      const loose = recs.filter((r) => coreName(r.name) === core);
+      const exact = recs.filter((r) => normName(r.name) === full || r.other_names.some((n) => normName(n) === full));
+      const loose = recs.filter((r) => namesOf(r).some((n) => sameCompany(n, input)));
       const tiers: [Rec[], string][] = [[byRegId, "registration number"], [exact, "legal name"], [loose, "legal name (ignoring legal form)"]];
       const tier = tiers.find(([t]) => t.length > 0);
       if (!tier) {
@@ -236,7 +261,8 @@ export function createRegistry(ctx: Ctx) {
       const rank = (r: Rec): number => Number(r.entity_status === "ACTIVE") * 2 + Number(r.lei_status === "ISSUED");
       const ordered = [...hits].sort((a, b) => rank(b) - rank(a));
       rec = ordered[0]!;
-      alternatives = ordered.slice(1, 9).map(describe);
+      // a duplicate or annulled LEI of the same entity is not a second company
+      alternatives = ordered.slice(1, 9).filter((r) => !/DUPLICATE|ANNULLED/.test(r.lei_status)).map(describe);
       matched = how;
     }
 

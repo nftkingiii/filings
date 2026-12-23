@@ -76,6 +76,17 @@ const SUFFIX: Record<string, string> = {
   "l l c": "llc",
   "aktiengesellschaft": "ag",
   "societas europaea": "se",
+  "gesellschaft mit beschrankter haftung": "gmbh",
+  "gesellschaft mit beschränkter haftung": "gmbh",
+  "societe anonyme": "sa",
+  "société anonyme": "sa",
+  "societa per azioni": "spa",
+  "società per azioni": "spa",
+  "naamloze vennootschap": "nv",
+  "besloten vennootschap": "bv",
+  "kabushiki kaisha": "kk",
+  "kabushiki gaisha": "kk",
+  "limited liability company": "llc",
 };
 const LEGAL_SUFFIXES = new Set([
   "inc", "corp", "co", "ltd", "llc", "plc", "lp", "llp", "sa", "ag", "se", "nv", "bv", "gmbh", "spa", "ab", "asa",
@@ -84,7 +95,7 @@ const LEGAL_SUFFIXES = new Set([
 
 /** Lower-case, punctuation-free, with legal suffixes spelled one way ("Incorporated" -> "inc"). */
 export function normName(raw: string): string {
-  let s = ` ${raw.toLowerCase()} `
+  let s = ` ${raw.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase()} `
     .replace(/\/[a-z]{2}\//g, " ") // EDGAR state tags such as /DE/
     .replace(/&/g, " and ")
     .replace(/[.,'’"()\/\\:;!?]/g, " ")
@@ -93,6 +104,45 @@ export function normName(raw: string): string {
   for (const [long, short] of Object.entries(SUFFIX)) s = s.replace(new RegExp(` ${long} `, "g"), ` ${short} `);
   s = s.replace(/^ the /, " ");
   return s.trim().replace(/\b([a-z]) (?=[a-z]\b)/g, "$1"); // "s a" -> "sa", "n v" -> "nv"
+}
+
+/** The trailing legal form of a name in its canonical spelling ("Siemens Aktiengesellschaft" -> "ag"), or "" when it has none. */
+export function formOf(raw: string): string {
+  const parts = normName(raw).split(" ");
+  const forms: string[] = [];
+  while (parts.length > 1 && LEGAL_SUFFIXES.has(parts[parts.length - 1]!)) forms.unshift(parts.pop()!);
+  return forms.join(" ");
+}
+
+/** Spelled-out and abbreviated forms of the legal form at the end of a name, for searching a register that holds one spelling. */
+const FORM_SPELLINGS: [string, string[]][] = [
+  ["ag", ["Aktiengesellschaft"]], ["gmbh", ["Gesellschaft mit beschränkter Haftung"]], ["ltd", ["Limited"]], ["inc", ["Incorporated"]],
+  ["corp", ["Corporation"]], ["co", ["Company"]], ["sa", ["Société Anonyme"]], ["spa", ["Società per Azioni"]], ["nv", ["Naamloze Vennootschap"]],
+  ["bv", ["Besloten Vennootschap"]], ["kk", ["Kabushiki Kaisha"]], ["se", ["Societas Europaea"]], ["plc", ["Public Limited Company"]], ["llc", ["Limited Liability Company"]],
+];
+export function nameSpellings(raw: string): string[] {
+  const form = formOf(raw);
+  const base = coreName(raw);
+  const out = new Set<string>([raw.trim()]);
+  const shown = raw.trim().replace(/[.,]+$/, "");
+  const stem = shown.split(/\s+/).slice(0, Math.max(1, base.split(" ").length)).join(" ").replace(/[\s.,;:]+$/, "");
+  if (form) {
+    for (const [short, longs] of FORM_SPELLINGS) {
+      if (short !== form) continue;
+      for (const l of longs) out.add(`${stem} ${l}`);
+      out.add(`${stem} ${short.toUpperCase()}`);
+    }
+    out.add(stem);
+  }
+  return [...out];
+}
+
+/** Two names are the same company name: equal ignoring legal-form words, and the legal forms agree when both give one ("Siemens AG" is not "Siemens plc"). */
+export function sameCompany(a: string, b: string): boolean {
+  if (coreName(a) !== coreName(b)) return false;
+  const fa = formOf(a);
+  const fb = formOf(b);
+  return !fa || !fb || fa === fb;
 }
 
 /** normName without trailing legal-form words: "Apple Inc." and "Apple" both become "apple". */

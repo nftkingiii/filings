@@ -1,4 +1,4 @@
-import { coreName, fetchJson, HttpError, normName, type Ctx } from "./core.ts";
+import { fetchJson, HttpError, normName, sameCompany, type Ctx } from "./core.ts";
 
 const API = "https://recherche-entreprises.api.gouv.fr/search";
 
@@ -38,10 +38,9 @@ export function createFrance(ctx: Ctx) {
     const rows: any[] = json.results;
     const bySiren = /^\d{9}$/.test(q) ? rows.filter((r) => r.siren === q) : [];
     const full = normName(input);
-    const core = coreName(input);
     const names = (r: any): string[] => [r.nom_raison_sociale, r.nom_complet, String(r.nom_complet ?? "").replace(/\s*\([^)]*\)\s*$/, "")].filter(Boolean).map(String);
     const exact = rows.filter((r) => names(r).some((n) => normName(n) === full));
-    const loose = rows.filter((r) => names(r).some((n) => coreName(n) === core));
+    const loose = rows.filter((r) => names(r).some((n) => sameCompany(n, input)));
     const hits = bySiren.length ? bySiren : exact.length ? exact : loose;
     if (!hits.length) return { company: null, similar: rows.slice(0, 6).map(label) };
     // several registrations under one name: the active one, then the one created first

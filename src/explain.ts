@@ -117,17 +117,30 @@ function explainBase(path: string, b: Body): { answer: string; confidence: numbe
     }
     case "/vendor-verify": {
       const where = String(b.registered_with);
+      const addr = `${b.jurisdiction ? ` (${b.jurisdiction})` : ""}${b.registered_address ? ` at ${b.registered_address}` : ""}`;
+      const via = b.tax_id_matched_on === "EU VIES VAT register";
       const id = b.tax_id_checked
         ? b.tax_id_matched_on
-          ? ` The tax id ${b.vat_number} matches the ${b.tax_id_matched_on}.`
+          ? via
+            ? ` The VAT number ${b.vat_number} is active in the European Commission's VIES register${b.vies_registered_name ? `, held under the name ${b.vies_registered_name}` : ", which does not publish the holder's name, so the link to this entity rests on the number being active and in the entity's country"}.`
+            : ` The tax id ${b.vat_number} matches the ${b.tax_id_matched_on}.`
           : ` The tax id ${b.vat_number} does not match the registrant's.`
-        : b.vat_number
-          ? ` The tax id ${b.vat_number} could not be checked against any register consulted, so it is not confirmed.`
-          : " No tax id was given, so only the registration was checked.";
+        : b.tax_id_unchecked_because
+          ? ` The tax id ${b.vat_number} could not be checked: ${b.tax_id_unchecked_because}.`
+          : b.vat_number
+            ? ` The tax id ${b.vat_number} could not be checked against any register consulted.`
+            : " No tax id was given, so only the registration was checked.";
+      if (b.valid === null) {
+        return {
+          answer: `Undetermined, not invalid: ${b.registered_name} is a live registration with ${where}${addr}, but the tax id could not be checked.${id}`,
+          confidence: 0.45,
+          reason: `The entity resolved to one record in ${where} and is live. Validity is only given when the tax id can be confirmed or refuted in a register consulted (SEC EIN, GLEIF registration number or LEI, EU VIES); here none could, so the answer is left unknown instead of valid or invalid.`,
+        };
+      }
       return {
-        answer: `${b.valid ? "Valid" : "Not valid"}: ${b.registered_name} is registered with ${where}${b.jurisdiction ? ` (${b.jurisdiction})` : ""}${b.registered_address ? ` at ${b.registered_address}` : ""}.${id}${b.invalid_because ? ` Reason: ${b.invalid_because}.` : ""}`,
-        confidence: b.tax_id_checked && b.tax_id_matched_on ? 0.96 : b.tax_id_checked ? 0.9 : 0.8,
-        reason: `The vendor resolved to one entity in ${where}; validity is the GLEIF entity status plus a comparison of the given tax id with the identifiers those registers hold (SEC EIN, GLEIF registration number, LEI). It is not a VAT-register lookup, a sanctions check or a solvency check.`,
+        answer: `${b.valid ? "Valid" : "Not valid"}: ${b.registered_name} is registered with ${where}${addr}.${id}${b.invalid_because ? ` Reason: ${b.invalid_because}.` : ""}`,
+        confidence: b.tax_id_checked && b.tax_id_matched_on ? (via && !b.vies_registered_name ? 0.85 : 0.96) : b.tax_id_checked ? 0.9 : 0.8,
+        reason: `The vendor resolved to one entity in ${where}; validity is the entity status plus a comparison of the given tax id with the identifiers those registers hold (SEC EIN, GLEIF registration number, LEI) or, for an EU VAT number, a lookup in the Commission's VIES register. It is not a sanctions check or a solvency check, and UK VAT numbers are not checked.`,
       };
     }
     case "/identity": {
