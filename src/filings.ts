@@ -86,17 +86,55 @@ function rowsOf(block: any): Row[] {
 
 const MAX_LISTED = 100;
 
-export function createFilings(ctx: Ctx, edgar: Edgar) {
+export function createFilings(ctx: Ctx, edgar: Edgar, registry?: (company: string, jurisdiction: string) => Promise<Record<string, unknown>>) {
   return async function filings(entityRaw: string, periodRaw: string, formRaw: string): Promise<Record<string, unknown>> {
     const entity = entityRaw.trim();
     if (!entity) throw new HttpError(400, "missing_entity");
     const split = splitEntity(entity);
     const form = formRaw.trim() ? normForm(formRaw) : split.form;
     const period = parsePeriod(periodRaw, ctx.now());
-    const issuer = await edgar.resolve(split.company || entity);
+
+    // Not a registrant: say so, show what else holds the name, and report zero SEC filings rather than refusing.
+    const notRegistrant = async (note: string): Promise<Record<string, unknown>> => {
+      const searched = ["SEC EDGAR company_tickers.json (every registrant with a ticker)"];
+      let elsewhere: string | null = null;
+      if (registry) {
+        searched.push("GLEIF legal-name search");
+        const g = await registry(split.company || entity, "").catch(() => null);
+        if (g?.found) elsewhere = `${g.legal_name} exists in GLEIF (LEI ${g.lei}, ${g.jurisdiction}) but is not an SEC registrant, so it files with its home regulator, not on EDGAR`;
+      }
+      return {
+        found: false,
+        entity: split.company || entity,
+        query: entity,
+        form: form ?? "any",
+        period: period.label,
+        period_start: period.start,
+        period_end: period.end,
+        filing_count: 0,
+        filed: false,
+        filings: [],
+        urls: [],
+        searched,
+        note: `${note}${elsewhere ? `; ${elsewhere}` : ""}`,
+        latest_filing_date: null,
+        latest_accession: null,
+        as_of: period.end,
+      };
+    };
+
+    let issuer;
+    try {
+      issuer = await edgar.resolve(split.company || entity, true);
+    } catch (e) {
+      if (e instanceof HttpError && (e.code === "unknown_company" || e.code === "unknown_ticker")) {
+        return notRegistrant(e.code === "unknown_ticker" ? `no SEC registrant trades under the ticker ${(e.extra.ticker as string | undefined) ?? ""}` : `no SEC registrant is named "${split.company || entity}"`);
+      }
+      throw e;
+    }
 
     const sub = await edgar.submissions(issuer.cik);
-    if (!sub) throw new HttpError(404, "unknown_company", { company: entity });
+    if (!sub) return notRegistrant(`SEC EDGAR holds no submissions record for CIK ${issuer.cik}`);
     let rows = rowsOf(sub.filings?.recent);
     // the "recent" block holds about the last 1,000 filings; older ones live in extra files
     const oldest = rows.length ? rows[rows.length - 1]!.filed : "9999";
@@ -127,10 +165,12 @@ export function createFilings(ctx: Ctx, edgar: Edgar) {
       cik: issuer.cik,
       tickers: (sub.tickers ?? issuer.tickers).join(", "),
       matched_by: issuer.matched_by,
+      alternatives: issuer.alternatives ?? [],
       form: form ?? "any",
       period: period.label,
       period_start: period.start,
       period_end: period.end,
+      found: true,
       filing_count: hits.length,
       filed: hits.length > 0,
       filings: listed.map(title),

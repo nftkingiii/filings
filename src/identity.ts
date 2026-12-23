@@ -1,6 +1,7 @@
 import { coreName, HttpError, normName, type Ctx } from "./core.ts";
 import type { Edgar } from "./edgar.ts";
 import { US_STATE_CODES, type createRegistry } from "./registry.ts";
+import { hostOf, type WdCompany, type WdCompanyFn } from "./wikidata.ts";
 
 type Registry = ReturnType<typeof createRegistry>;
 type Body = Record<string, unknown>;
@@ -25,6 +26,16 @@ export interface Profile {
   gleif: Body | null;
   /** why GLEIF is absent, when it is */
   gleif_note: string | null;
+  /** the Wikidata item found from a web domain or a name, when the registries did not pin the company */
+  wd: WdCompany | null;
+  /** the web domain asked about, normalised */
+  domain: string | null;
+  /** every source consulted, in order */
+  searched: string[];
+  /** other entities the same words could mean */
+  alternatives: string[];
+  /** what was and was not established, in plain words */
+  notes: string[];
 }
 
 const tidy = (s: unknown): string | null => {
@@ -41,11 +52,11 @@ function edgarAddress(a: any): string | null {
 }
 
 /** "ticker AAPL", "AAPL", "Apple" -> one SEC registrant joined to its GLEIF record; each side is only used when it pins to one entity. */
-export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry) {
-  async function edgarSide(input: string): Promise<EdgarSide | null> {
+export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry, wikidata?: WdCompanyFn) {
+  async function edgarSide(input: string): Promise<(EdgarSide & { alternatives: string[] }) | null> {
     let issuer;
     try {
-      issuer = await edgar.resolve(input);
+      issuer = await edgar.resolve(input, true);
     } catch (e) {
       // not an SEC registrant (or a bare name that is no ticker): the caller may still find it in GLEIF
       if (e instanceof HttpError && (e.code === "unknown_company" || e.code === "unknown_ticker")) return null;
@@ -67,60 +78,160 @@ export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry) {
       website: tidy(sub.website),
       entity_type: tidy(sub.entityType),
       matched_by: issuer.matched_by,
+      alternatives: issuer.alternatives ?? [],
     };
   }
 
   async function gleifSide(name: string, jurisdiction: string): Promise<{ rec: Body | null; note: string | null }> {
     // SEC names are short forms ("MICROSOFT CORP"); GLEIF matches on the registered spelling ("MICROSOFT CORPORATION"),
-    // so the bare name is tried too. The registry then accepts only one entity whose name equals the query ignoring legal form.
+    // so the bare name is tried too. The registry accepts only an entity whose name equals the query ignoring legal form.
     // The SEC state of incorporation is a hint only: a record registered elsewhere is still found by name alone.
     const core = coreName(name);
     const tries: [string, string][] = [[name, jurisdiction], [name, ""], [core, jurisdiction], [core, ""]];
     const seen = new Set<string>();
-    let last: HttpError | null = null;
     for (const [n, j] of tries) {
       if (!n || seen.has(`${n}|${j}`)) continue;
       seen.add(`${n}|${j}`);
-      try {
-        return { rec: await registry(n, j), note: null };
-      } catch (err) {
-        if (!(err instanceof HttpError)) throw err;
-        last = err;
-        if (err.code !== "company_not_found" && err.code !== "no_exact_match") break;
+      const body = await registry(n, j, { france: false });
+      if (body.found === true) {
+        const alts = (body.alternatives as string[] | undefined) ?? [];
+        return { rec: body, note: alts.length ? `GLEIF lists ${alts.length + 1} entities with this legal name; the active one is used` : null };
       }
     }
-    const e = last!;
-    if (e.code === "company_not_found" || e.code === "no_exact_match") return { rec: null, note: "GLEIF holds no entity with this exact legal name" };
-    if (e.code === "ambiguous_company") return { rec: null, note: "GLEIF lists several entities with this legal name, so none is used" };
-    if (e.code === "gleif_unavailable" || e.code === "gleif_rate_limited" || e.code === "source_unreachable") throw e;
-    return { rec: null, note: `GLEIF gave no usable record (${e.code})` };
+    return { rec: null, note: "GLEIF holds no entity with this exact legal name" };
+  }
+
+  /** The page title and og:site_name of a company's own site: the name it uses for itself. */
+  async function siteNames(host: string): Promise<string[]> {
+    for (const url of [`https://www.${host}/`, `https://${host}/`]) {
+      try {
+        const res = await ctx.fetch(url, { headers: { "user-agent": "Mozilla/5.0 (compatible; Filings-miner/0.1)", accept: "text/html" }, signal: AbortSignal.timeout(8000), redirect: "follow" });
+        if (res.status !== 200) continue;
+        const html = (await res.text()).slice(0, 300_000);
+        const names: string[] = [];
+        const og = html.match(/<meta[^>]+property=["']og:site_name["'][^>]+content=["']([^"']+)["']/i) ?? html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:site_name["']/i);
+        if (og) names.push(og[1]!);
+        const title = html.match(/<title[^>]*>([^<]{1,200})<\/title>/i)?.[1];
+        if (title) {
+          const parts = title.replace(/&amp;/g, "&").split(/\s[|\u2013\u2014\-:\u00b7]\s|\s*\|\s*/).map((x) => x.trim()).filter(Boolean);
+          if (parts.length) names.push(parts[0]!, parts[parts.length - 1]!);
+        }
+        return [...new Set(names.map((n) => n.replace(/\s+/g, " ").trim()).filter((n) => n.length >= 2 && n.length <= 80))];
+      } catch {
+        /* unreachable site: try the next form */
+      }
+    }
+    return [];
   }
 
   return async function profile(raw: string): Promise<Profile> {
     const input = raw.trim();
     if (!input) throw new HttpError(400, "missing_company");
-    if (/^(https?:\/\/)?(www\.)?[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,}(\/.*)?$/i.test(input) && !/\s/.test(input)) {
-      throw new HttpError(422, "domain_not_supported", {
-        company: input,
-        note: "SEC EDGAR and GLEIF are indexed by name, ticker, CIK or LEI, not by web domain; give the company name instead.",
-      });
-    }
-    const e = await edgarSide(input);
-    let g: { rec: Body | null; note: string | null };
-    if (e) {
-      const st = e.state_of_incorporation;
-      g = await gleifSide(e.name, st && US_STATE_CODES.has(st) ? `US-${st}` : "");
+    const searched: string[] = [];
+    const notes: string[] = [];
+    const host = hostOf(input);
+    const out: Profile = { edgar: null, gleif: null, gleif_note: null, wd: null, domain: host, searched, alternatives: [], notes };
+
+    // Join the registries to whatever Wikidata found: by its CIK and LEI when it holds them, else by its exact label.
+    const joinFromWikidata = async (w: WdCompany): Promise<void> => {
+      if (w.cik != null) {
+        searched.push(`SEC EDGAR CIK ${w.cik} (from Wikidata)`);
+        out.edgar = await edgarSide(String(w.cik));
+      }
+      // an item can list several LEIs: the one whose registered name is the item's own name is the company's
+      const pick: Body[] = [];
+      for (const lei of w.leis.slice(0, 4)) {
+        searched.push(`GLEIF LEI ${lei} (from Wikidata)`);
+        const g = await registry(lei, "", { france: false });
+        if (g.found === true) pick.push(g);
+      }
+      const same = pick.filter((g) => coreName(String(g.legal_name)) === coreName(w.label) || normName(String(g.legal_name)).startsWith(normName(w.label)));
+      const chosen = pick.length === 1 ? pick[0] : same.length === 1 ? same[0] : null;
+      if (chosen) out.gleif = chosen;
+      else if (pick.length > 1) notes.push(`Wikidata lists ${w.leis.length} LEIs on this item and none is unambiguously the company's own, so none is used`);
+    };
+
+    if (host && wikidata) {
+      searched.push(`Wikidata items whose official website (P856) is ${host}`);
+      let w = await wikidata.domain(host);
+      if (w.company) {
+        out.wd = w.company;
+        out.alternatives = w.company.alternatives;
+      } else {
+        notes.push(w.note ?? "Wikidata has no item for this domain");
+        searched.push(`the name ${host} uses for itself (its home page title)`);
+        // "Atlas Copco Group Homepage": the full title, then the title with trailing words dropped (never below two words)
+        const variants: string[] = [];
+        for (const n of await siteNames(host)) {
+          const words = n.split(" ");
+          variants.push(n);
+          for (let k = words.length - 1; k >= Math.min(2, words.length); k--) variants.push(words.slice(0, k).join(" "));
+        }
+        const deadline = performance.now() + 20_000; // a slow Wikidata must not hold the answer past the caller's patience
+        for (const n of [...new Set(variants)]) {
+          if (performance.now() > deadline) {
+            notes.push("the search of Wikidata by the site's own name was stopped after 20 seconds");
+            break;
+          }
+          searched.push(`Wikidata item labelled "${n}"`);
+          const byName = await wikidata.name(n, false);
+          if (byName.company) {
+            out.wd = { ...byName.company, matched_by: `the site's own name "${n}", then the exact Wikidata label` };
+            out.alternatives = byName.company.alternatives;
+            if (byName.company.domain && byName.company.domain !== host) notes.push(`its Wikidata official website is ${byName.company.domain}, not ${host}`);
+            break;
+          }
+        }
+      }
+      if (out.wd) await joinFromWikidata(out.wd);
+      if (!out.wd) {
+        // the registries by the bare brand in the domain, only when it equals a registered name exactly
+        const brand = host.split(".")[0]!;
+        searched.push(`SEC EDGAR and GLEIF for the name "${brand}"`);
+        const e = await edgarSide(brand);
+        if (e && coreName(e.name) === coreName(brand)) out.edgar = e;
+      }
+    } else if (host && !wikidata) {
+      notes.push("web domains are not searched without Wikidata");
     } else {
-      g = await gleifSide(input, "");
-      if (!g.rec) {
-        throw new HttpError(404, "company_not_found", { company: input, note: `Not an SEC registrant, and ${g.note ?? "GLEIF has no record"}.` });
+      searched.push("SEC EDGAR company_tickers.json");
+      const e = await edgarSide(input);
+      out.edgar = e;
+      if (e) out.alternatives = e.alternatives;
+      searched.push("GLEIF legal-name search");
+      if (e) {
+        const st = e.state_of_incorporation;
+        const g = await gleifSide(e.name, st && US_STATE_CODES.has(st) ? `US-${st}` : "");
+        out.gleif = g.rec;
+        out.gleif_note = g.rec ? g.note : g.note;
+      } else {
+        const g = await gleifSide(input, "");
+        out.gleif = g.rec;
+        out.gleif_note = g.note;
+        if (!g.rec) {
+          if (wikidata) {
+            searched.push(`Wikidata item labelled "${input}" (private companies and subsidiaries)`);
+            const w = await wikidata.name(input, true);
+            if (w.company) {
+              out.wd = w.company;
+              out.alternatives = w.company.alternatives;
+              await joinFromWikidata(w.company);
+            } else notes.push(w.note ?? "Wikidata has no matching item");
+          }
+          if (!out.wd) {
+            searched.push("French national company register (recherche-entreprises)");
+            const g2 = await registry(input, "");
+            if (g2.found === true) out.gleif = g2;
+          }
+        } else if (g.note) out.alternatives = (g.rec.alternatives as string[] | undefined) ?? [];
       }
     }
-    if (g.rec && e && normName(String(g.rec.legal_name)) !== normName(e.name) && coreName(String(g.rec.legal_name)) !== coreName(e.name)) {
+    if (out.gleif && out.edgar && normName(String(out.gleif.legal_name)) !== normName(out.edgar.name) && coreName(String(out.gleif.legal_name)) !== coreName(out.edgar.name)) {
       // two different names: never merge two possibly different companies
-      return { edgar: e, gleif: null, gleif_note: "the GLEIF record's name does not match the SEC registrant" };
+      out.gleif_note = "the GLEIF record's name does not match the SEC registrant";
+      out.gleif = null;
     }
-    return { edgar: e, gleif: g.rec, gleif_note: g.rec ? null : g.note };
+    return out;
   };
 }
 

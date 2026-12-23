@@ -123,10 +123,11 @@ endpoints:
     external_path: /identity
     method: GET
     description: >
-      B2B_IDENTITY_ENRICHMENT_GENERAL. Company identity from SEC EDGAR and GLEIF: legal name, SIC industry, headquarters,
-      CIK, tickers, state of incorporation, LEI, jurisdiction, direct and ultimate parent, and employee_count with
-      employee_count_as_of from Wikidata (P1128) on the item matched by LEI or CIK. employee_count is null, with the reason in
-      not_available, when no item matches confidently or none has a value. A web domain as input is refused.
+      B2B_IDENTITY_ENRICHMENT_GENERAL. Company identity from a name or a web domain, read from SEC EDGAR, GLEIF and
+      Wikidata: legal name, website, industry, headquarters, CIK, tickers, LEI, jurisdiction, parent, and employee_count
+      (dated, from Wikidata P1128). A domain is matched on the Wikidata official-website property; private companies and
+      subsidiaries are found by exact Wikidata label. Where nothing is found the reply is a 200 with found false, the
+      sources searched and low confidence; employee_count, industry and headquarters are null rather than estimated.
     intents: [B2B_IDENTITY_ENRICHMENT_GENERAL]
     params:
       query:
@@ -230,4 +231,3 @@ intent_mapping:
       industry: { path: industry }
       headquarters: { path: headquarters }
       employee_count: { path: employee_count }
-      employee_count_as_of: { path: employee_count_as_of }

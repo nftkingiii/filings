@@ -1,11 +1,11 @@
 import { HttpError, type Ctx, type Reply } from "./core.ts";
 import { createEdgar } from "./edgar.ts";
-import { explain } from "./explain.ts";
+import { explain, explainNotFound } from "./explain.ts";
 import { createFilings } from "./filings.ts";
 import { createFinancials } from "./financials.ts";
 import { createIdentity } from "./identity.ts";
 import { createRegistry } from "./registry.ts";
-import { createWikidata } from "./wikidata.ts";
+import { createWikidata, createWikidataCompany } from "./wikidata.ts";
 import { createEnrich, createVendor } from "./vendor.ts";
 
 export const defaultCtx = (): Ctx => ({
@@ -15,16 +15,21 @@ export const defaultCtx = (): Ctx => ({
   timeoutMs: 12_000,
 });
 
+const SOFT_FINANCIALS = new Set([
+  "unknown_company", "unknown_ticker", "name_ticker_mismatch", "no_market_data", "no_xbrl_financials", "no_current_shares_outstanding",
+  "not_listed", "price_unavailable", "stale_price", "share_classes_priced_differently", "ambiguous_company",
+]);
 const RETRY = new Set(["source_unreachable", "sec_unavailable", "gleif_unavailable"]);
 
 export function createApp(ctx: Ctx = defaultCtx()) {
   const edgar = createEdgar(ctx);
   const financials = createFinancials(ctx, edgar);
-  const filings = createFilings(ctx, edgar);
   const registry = createRegistry(ctx);
-  const profile = createIdentity(ctx, edgar, registry);
+  const filings = createFilings(ctx, edgar, registry);
+  const wikidata = createWikidataCompany(ctx);
+  const profile = createIdentity(ctx, edgar, registry, wikidata);
   const vendor = createVendor(profile);
-  const enrich = createEnrich(profile, createWikidata(ctx));
+  const enrich = createEnrich(profile, createWikidata(ctx), wikidata);
   const p = (q: URLSearchParams, k: string): string => q.get(k) ?? "";
 
   const routes: Record<string, (q: URLSearchParams) => Promise<Record<string, unknown>>> = {
@@ -53,8 +58,25 @@ export function createApp(ctx: Ctx = defaultCtx()) {
         await ctx.sleep(800);
         return route(query);
       });
-      return { status: 200, body: { ...body, ...explain(path, body) } };
+      return { status: 200, body: { ...body, ...(body.found === false ? explainNotFound(path, body) : explain(path, body)) } };
     } catch (e) {
+      if (e instanceof HttpError && path === "/financials" && SOFT_FINANCIALS.has(e.code)) {
+        // a well-formed question gets a plain "could not establish it", never a bare refusal
+        return {
+          status: 200,
+          body: {
+            found: false,
+            asset: query.get("asset") ?? query.get("company") ?? query.get("ticker") ?? "",
+            market_cap_usd: null,
+            volume_24h_usd: null,
+            metrics: null,
+            reason_code: e.code,
+            ...e.extra,
+            as_of: new Date(ctx.now()).toISOString().slice(0, 10),
+            ...explainNotFound(path, { asset: query.get("asset") ?? query.get("company") ?? query.get("ticker") ?? "", reason_code: e.code, ...e.extra }),
+          },
+        };
+      }
       if (e instanceof HttpError) return { status: e.status, body: { error: e.code, ...e.extra } };
       return { status: 502, body: { error: "upstream_failure" } };
     }

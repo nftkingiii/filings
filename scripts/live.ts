@@ -66,7 +66,17 @@ const SCENARIOS: { name: string; path: string; query: Record<string, string> }[]
   { name: "identity Wikidata item without P1128", path: "/identity", query: { company: "Plug Power" } },
   { name: "identity ticker MSFT", path: "/identity", query: { company: "MSFT" } },
   { name: "identity not an SEC registrant (GLEIF only)", path: "/identity", query: { company: "Tesco PLC" } },
-  { name: "identity web domain refused", path: "/identity", query: { company: "apple.com" } },
+  { name: "identity domain nvidia.com", path: "/identity", query: { company: "nvidia.com" } },
+  { name: "identity domain siemens.com", path: "/identity", query: { company: "siemens.com" } },
+  { name: "identity domain atlascopcogroup.com", path: "/identity", query: { company: "atlascopcogroup.com" } },
+  { name: "identity domain no company at all", path: "/identity", query: { company: "zzqxv-nonexistent-example.com" } },
+  { name: "identity private company Piedmont Airlines", path: "/identity", query: { company: "Piedmont Airlines" } },
+  { name: "identity fund with jurisdiction in brackets", path: "/identity", query: { company: "NB Secondary Opportunities Offshore EU Fund VI-Euro SCSp (Luxembourg)" } },
+  { name: "identity Enel S.p.A.", path: "/identity", query: { company: "Enel S.p.A." } },
+  { name: "registry French company from the national register", path: "/registry", query: { company: "CHAMAND PIERRE PLOMBERIE", jurisdiction: "France" } },
+  { name: "registry fund with jurisdiction in brackets", path: "/registry", query: { company: "NB Secondary Opportunities Offshore EU Fund VI-Euro SCSp (Luxembourg)" } },
+  { name: "filings NEXT PLC is not an SEC registrant", path: "/filings", query: { entity: "NEXT PLC", period: "2024" } },
+  { name: "vendor not in any register", path: "/vendor-verify", query: { vendor: "Quuxbarbaz Holdings Intergalactic", vat_number: "GB123456789" } },
   { name: "identity unknown", path: "/identity", query: { company: "Quuxbarbaz Holdings Intergalactic" } },
 ];
 

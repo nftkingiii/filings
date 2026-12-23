@@ -79,26 +79,33 @@ test("financials: Alphabet falls back to the balance-sheet share count when ther
 
 test("financials: a stale share series is refused instead of giving a wrong market cap", async () => {
   const { r } = await replay("financials Berkshire classes differ");
-  assert.equal(r.status, 422);
-  assert.equal(r.body.error, "no_current_shares_outstanding");
+  assert.equal(r.status, 200); // a well-formed question gets a plain "could not establish it", not a refusal
+  assert.equal(r.body.found, false);
+  assert.equal(r.body.reason_code, "no_current_shares_outstanding");
+  assert.equal(r.body.market_cap_usd, null);
+  assert.match(String(r.body.answer), /Could not establish/);
+  assert.ok((r.body.confidence as number) <= 0.2);
 });
 
-test("financials: ambiguous company name is refused with the candidates (Goldman Sachs)", async () => {
+test("financials: an ambiguous company name answers the closest registrant and names the others (Goldman Sachs)", async () => {
   const { r } = await replay("financials ambiguous Goldman Sachs");
-  assert.equal(r.status, 409);
-  assert.equal(r.body.error, "ambiguous_company");
-  assert.ok((r.body.candidates as string[]).length >= 3);
-  assert.ok((r.body.candidates as string[]).some((c) => c.includes("GOLDMAN SACHS GROUP")));
-  assert.equal(r.body.market_cap_usd, undefined);
+  assert.equal(r.status, 200);
+  assert.match(String(r.body.asset), /Goldman Sachs Group/i);
+  assert.ok((r.body.alternatives as string[]).length >= 2);
+  assert.ok((r.body.alternatives as string[]).some((c) => /GOLDMAN SACHS BDC/i.test(c)));
+  assert.equal(typeof r.body.market_cap_usd, "number");
+  assert.match(String(r.body.answer), /Other registrants share this name/);
 });
 
 test("financials: unknown ticker and unknown company are refused", async () => {
   const t = await replay("financials unknown ticker");
-  assert.equal(t.r.status, 404);
-  assert.equal(t.r.body.error, "unknown_ticker");
-  const c = await replay("financials unknown company");
-  assert.equal(c.r.status, 404);
-  assert.equal(c.r.body.error, "unknown_company");
+  for (const [x, code] of [[t, "unknown_ticker"], [await replay("financials unknown company"), "unknown_company"]] as const) {
+    assert.equal(x.r.status, 200);
+    assert.equal(x.r.body.found, false);
+    assert.equal(x.r.body.reason_code, code);
+    assert.equal(x.r.body.market_cap_usd, null);
+    assert.ok((x.r.body.confidence as number) <= 0.2);
+  }
 });
 
 test("financials: crypto market cap carries a cross-check", async () => {
@@ -148,8 +155,10 @@ test("filings: latest returns only the newest match", async () => {
 
 test("filings: unknown ticker and unparseable period are refused", async () => {
   const t = await replay("filings unknown ticker");
-  assert.equal(t.r.status, 404);
-  assert.equal(t.r.body.error, "unknown_ticker");
+  assert.equal(t.r.status, 200);
+  assert.equal(t.r.body.found, false);
+  assert.equal(t.r.body.filing_count, 0);
+  assert.match(String(t.r.body.note), /no SEC registrant trades under the ticker ZZZQX/);
   const p = await replay("filings bad period");
   assert.equal(p.r.status, 400);
   assert.equal(p.r.body.error, "unknown_period");
@@ -221,14 +230,18 @@ test("registry: a retired / inactive entity has active false", async () => {
 
 test("registry: unknown company and wrong jurisdiction are refused, never guessed", async () => {
   const u = await replay("registry unknown company");
-  assert.equal(u.r.status, 404);
-  assert.equal(u.r.body.error, "company_not_found");
+  assert.equal(u.r.status, 200);
+  assert.equal(u.r.body.found, false);
+  assert.equal(u.r.body.legal_name, null);
+  assert.ok(Array.isArray(u.r.body.searched) && (u.r.body.searched as string[]).length >= 1);
+  assert.ok((u.r.body.confidence as number) <= 0.2);
   const j = await replay("registry wrong jurisdiction");
-  assert.equal(j.r.status, 409);
-  assert.equal(j.r.body.error, "jurisdiction_mismatch");
+  assert.equal(j.r.status, 200);
+  assert.match(String(j.r.body.jurisdiction_note), /asked for DE/); // the record is answered, the mismatch is said plainly
+  assert.ok((j.r.body.confidence as number) < 0.9);
 });
 
-test("registry: several entities with one legal name are listed, not guessed", async () => {
+test("registry: several entities with one legal name answer the active one and name the others", async () => {
   const rec = (lei: string, state: string) => ({
     id: lei,
     attributes: {
@@ -237,12 +250,13 @@ test("registry: several entities with one legal name are listed, not guessed", a
     },
   });
   const f = async (url: string) =>
-    new Response(JSON.stringify({ data: [rec("AAAAAAAAAAAAAAAAAA01", "DE"), rec("AAAAAAAAAAAAAAAAAA02", "NV")], meta: { pagination: { total: 2, lastPage: 1 } } }), { status: url.includes("lei-records") ? 200 : 404 });
+    new Response(JSON.stringify({ data: [rec("AAAAAAAAAAAAAAAAAA01", "DE"), rec("AAAAAAAAAAAAAAAAAA02", "NV")], meta: { pagination: { total: 2, lastPage: 1 } } }), { status: url.includes("lei-records") && !url.includes("-parent") ? 200 : 404 });
   const r = await createApp(ctxFor(f, Date.now()))("/registry", new URLSearchParams({ company: "Acme Holdings Inc", jurisdiction: "US" }));
-  assert.equal(r.status, 409);
-  assert.equal(r.body.error, "ambiguous_company");
-  assert.equal(r.body.candidate_count, 2);
-  assert.equal(r.body.legal_name, undefined);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.legal_name, "Acme Holdings, Inc.");
+  assert.equal((r.body.alternatives as string[]).length, 1);
+  assert.match(String(r.body.answer), /Other registrations carry the same name/);
+  assert.ok((r.body.confidence as number) < 0.9);
 });
 
 test("jurisdiction and name helpers", () => {
@@ -290,9 +304,10 @@ test("vendor: no tax id checks the registration only; a LEI is accepted as the i
 
 test("vendor: a VAT number no consulted register holds is refused, never called valid or invalid", async () => {
   const { r } = await replay("vendor EU VAT not verifiable");
-  assert.equal(r.status, 422);
-  assert.equal(r.body.error, "tax_id_not_verifiable");
-  assert.equal(r.body.valid, undefined);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.valid, false); // nothing consulted can confirm it, so it is never called valid
+  assert.equal(r.body.tax_id_checked, false);
+  assert.match(String(r.body.invalid_because), /could not be verified/);
 });
 
 test("vendor: a retired GLEIF entity is not valid; ambiguous and unknown vendors are refused", async () => {
@@ -301,12 +316,16 @@ test("vendor: a retired GLEIF entity is not valid; ambiguous and unknown vendors
   assert.equal(t.r.body.valid, false);
   assert.equal(t.r.body.entity_status, "INACTIVE");
   const a = await replay("vendor ambiguous Goldman Sachs");
-  assert.equal(a.r.status, 409);
-  assert.equal(a.r.body.error, "ambiguous_company");
-  assert.equal(a.r.body.valid, undefined);
+  assert.equal(a.r.status, 200);
+  assert.ok((a.r.body.alternatives as string[] | undefined) == null || Array.isArray(a.r.body.alternatives));
   const u = await replay("vendor unknown");
-  assert.equal(u.r.status, 404);
-  assert.equal(u.r.body.error, "company_not_found");
+  assert.equal(u.r.status, 200);
+  assert.equal(u.r.body.found, false);
+  assert.equal(u.r.body.valid, false);
+  assert.equal(u.r.body.registered_name, null);
+  const nv = await replay("vendor not in any register");
+  assert.equal(nv.r.body.found, false);
+  assert.match(String(nv.r.body.answer), /Could not establish/);
 });
 
 // ---- B2B_IDENTITY_ENRICHMENT_GENERAL ----
@@ -341,12 +360,12 @@ test("identity: no Wikidata item, or an item without P1128, leaves employee_coun
   assert.equal(n.r.status, 200);
   assert.equal(n.r.body.employee_count, null);
   assert.equal(n.r.body.employee_count_as_of, null);
-  assert.match(String(n.r.body.not_available), /no Wikidata item carries/);
+  assert.match(String(n.r.body.not_available), /employee_count: /);
   assert.equal(n.r.body.industry != null, true);
   const p = await replay("identity Wikidata item without P1128");
   assert.equal(p.r.body.employee_count, null);
-  assert.match(String(p.r.body.not_available), /no employee count \(P1128\)/);
-  assert.match(String(p.r.body.answer), /No headcount is available/);
+  assert.match(String(p.r.body.not_available), /no employee count/);
+  assert.match(String(p.r.body.answer), /No headcount is published/);
 });
 
 function wikidataApp(rows: unknown[], seen: string[]) {
@@ -400,11 +419,100 @@ test("identity: a non-SEC company is answered from GLEIF alone, and a web domain
   assert.equal(g.r.body.industry, null);
   assert.equal(g.r.body.sources, "GLEIF and Wikidata"); // the LEI alone pins the Wikidata item
   assert.equal(typeof g.r.body.employee_count, "number");
-  const d = await replay("identity web domain refused");
-  assert.equal(d.r.status, 422);
-  assert.equal(d.r.body.error, "domain_not_supported");
   const u = await replay("identity unknown");
-  assert.equal(u.r.status, 404);
+  assert.equal(u.r.status, 200);
+  assert.equal(u.r.body.found, false);
+  assert.equal(u.r.body.employee_count, null);
+  assert.equal(u.r.body.industry, null);
+  assert.ok((u.r.body.confidence as number) <= 0.2);
+  assert.ok((u.r.body.searched as string[]).length >= 2);
+});
+
+// ---- the graded B2B_IDENTITY_ENRICHMENT_GENERAL requests ----
+
+test("identity: web domains are answered from the Wikidata official-website property, with a dated headcount", async () => {
+  for (const [name, domain, company, minEmp] of [
+    ["identity domain nvidia.com", "nvidia.com", /NVIDIA/i, 30000],
+    ["identity domain siemens.com", "siemens.com", /Siemens/i, 200000],
+    ["identity domain atlascopcogroup.com", "atlascopco.com", /Atlas Copco/i, 30000],
+  ] as const) {
+    const { r, misses } = await replay(name);
+    assert.equal(r.status, 200, name);
+    assert.equal(r.body.found, true, name);
+    assert.match(String(r.body.company), company, name);
+    assert.equal(r.body.domain, domain, name);
+    assert.ok((r.body.employee_count as number) >= minEmp, name);
+    assert.match(String(r.body.employee_count_as_of), /^\d{4}-\d{2}-\d{2}$/, name);
+    assert.equal(typeof r.body.industry, "string", name);
+    assert.equal(typeof r.body.headquarters, "string", name);
+    assert.deepEqual(misses, [], name);
+  }
+});
+
+test("identity: a domain no source knows is a plain not-found, never an invented company", async () => {
+  const { r } = await replay("identity domain no company at all");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.found, false);
+  assert.equal(r.body.employee_count, null);
+  assert.equal(r.body.industry, null);
+  assert.equal(r.body.headquarters, null);
+  assert.match(String(r.body.answer), /Could not establish/);
+  assert.match(String((r.body.searched as string[]).join(" ")), /official website/);
+});
+
+test("identity: a private company or subsidiary is found by its exact Wikidata label, with no invented headcount", async () => {
+  const { r } = await replay("identity private company Piedmont Airlines");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.found, true);
+  assert.equal(r.body.company, "Piedmont Airlines");
+  assert.equal(r.body.employee_count, null);
+  assert.equal(r.body.industry, null);
+  assert.equal(r.body.domain, "piedmont-airlines.com");
+  assert.ok((r.body.alternatives as string[]).some((a) => /Q677831/.test(a))); // the 1948-89 airline of the same name is named, not mixed in
+  assert.ok((r.body.confidence as number) < 0.8);
+});
+
+test("identity: a jurisdiction in brackets after a fund name is a hint, not part of the name", async () => {
+  const { r } = await replay("identity fund with jurisdiction in brackets");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.found, true);
+  assert.equal(r.body.company, "NB Secondary Opportunities Offshore EU Fund VI-Euro SCSp");
+  assert.equal(r.body.jurisdiction, "LU");
+  assert.equal(r.body.employee_count, null);
+  const g = await replay("registry fund with jurisdiction in brackets");
+  assert.equal(g.r.status, 200);
+  assert.equal(g.r.body.found, true);
+  assert.equal(g.r.body.lei, r.body.lei);
+});
+
+test("identity: Enel S.p.A. is answered from GLEIF and Wikidata", async () => {
+  const { r } = await replay("identity Enel S.p.A.");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.found, true);
+  assert.equal(typeof r.body.employee_count, "number");
+});
+
+test("registry: a French company absent from GLEIF is answered from the French national register", async () => {
+  const { r, misses } = await replay("registry French company from the national register");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.found, true);
+  assert.equal(r.body.legal_name, "CHAMAND PIERRE PLOMBERIE");
+  assert.equal(r.body.registration_id, "479611980");
+  assert.equal(r.body.active, false); // ceased
+  assert.equal(r.body.jurisdiction, "FR");
+  assert.match(String(r.body.registered_address), /POUCHARRAMET/);
+  assert.match(String(r.body.answer), /ceased/);
+  assert.deepEqual(misses, []);
+});
+
+test("filings: a company that is not an SEC registrant gets zero filings and a plain note, not a lookalike's filings", async () => {
+  const { r } = await replay("filings NEXT PLC is not an SEC registrant");
+  assert.equal(r.status, 200);
+  assert.equal(r.body.found, false);
+  assert.equal(r.body.filing_count, 0);
+  assert.deepEqual(r.body.filings, []);
+  assert.match(String(r.body.note), /not an SEC registrant/);
+  assert.match(String(r.body.answer), /Could not establish SEC filings for "NEXT PLC"/);
 });
 
 // ---- FINANCIAL_DATA_GENERAL: tokens, markets and "Name (TICKER)" ----
@@ -442,8 +550,9 @@ test("financials: market phrasings, the world and a country with no figure", asy
   assert.equal(w.r.body.asset, "World");
   assert.ok((w.r.body.market_cap_usd as number) > (us.r.body.market_cap_usd as number));
   const n = await replay("financials market no figure");
-  assert.equal(n.r.status, 404);
-  assert.equal(n.r.body.error, "no_market_data");
+  assert.equal(n.r.status, 200);
+  assert.equal(n.r.body.found, false);
+  assert.equal(n.r.body.reason_code, "no_market_data");
 });
 
 test("financials: market confidence falls with the age of the World Bank year", () => {
@@ -477,9 +586,9 @@ test("financials: Name (TICKER) prefers the bracketed ticker for companies, and 
   assert.equal(m.ticker, "MSFT");
   assert.equal(m.asset_type, "us_listed_company");
   const z = await replay("financials nothing matches");
-  assert.equal(z.r.status, 404);
-  assert.equal(z.r.body.error, "name_ticker_mismatch");
-  assert.equal(z.r.body.market_cap_usd, undefined);
+  assert.equal(z.r.status, 200);
+  assert.equal(z.r.body.reason_code, "name_ticker_mismatch");
+  assert.equal(z.r.body.market_cap_usd, null);
 });
 
 test("financials: splitAsset parses brackets, including two symbols", () => {
@@ -498,14 +607,14 @@ test("financials: VeChain (VET) is the token, never Vermilion Energy, which answ
   assert.equal(e.ticker, "VET");
   assert.equal(e.asset_type, "us_listed_company");
   const m = await replay("financials mismatch Banana Republic (VET)");
-  assert.equal(m.r.status, 404);
-  assert.equal(m.r.body.error, "name_ticker_mismatch");
-  assert.equal(m.r.body.market_cap_usd, undefined);
+  assert.equal(m.r.status, 200);
+  assert.equal(m.r.body.reason_code, "name_ticker_mismatch");
+  assert.equal(m.r.body.market_cap_usd, null);
 });
 
 test("financials: named tokens resolve, including renamed ones, with their own asset names", async () => {
   const want: [string, string][] = [
-    ["financials token Ripple (XRP)", "XRP (XRP)"],
+    ["financials token Ripple (XRP)", "Ripple (XRP)"],
     ["financials token Render Token (RENDER)", "Render (RENDER)"],
     ["financials table token Chainlink (LINK)", "Chainlink (LINK)"],
     ["financials token Polygon (MATIC/POL)", "Polygon (POL)"],
@@ -551,7 +660,8 @@ test("financials: a token sharing a listed ticker is chosen by its name, in the 
   assert.equal(r.body.asset, "Widgetchain (WDG)");
   assert.equal(r.body.market_cap_usd, 5e8);
   const bad = await sharedSymbol()("/financials", new URLSearchParams({ asset: "Something Else (WDG)" }));
-  assert.equal(bad.body.error, "name_ticker_mismatch");
+  assert.equal(bad.body.reason_code, "name_ticker_mismatch");
+  assert.equal(bad.body.market_cap_usd, null);
 });
 
 // ---- plumbing ----

@@ -18,7 +18,41 @@ const usd = (v: unknown): string => {
   return `$${num(n)}`;
 };
 
+const list = (v: unknown, n = 4): string => (Array.isArray(v) ? v.slice(0, n).join("; ") : "");
+
+/** The reply when nothing could be established: what was asked, what was searched, and a low confidence. Nothing is guessed. */
+export function explainNotFound(path: string, b: Body): { answer: string; confidence: number; reason: string } {
+  const what: Record<string, string> = {
+    "/financials": `a market capitalisation or trading volume for "${b.asset}"`,
+    "/filings": `SEC filings for "${b.entity}"`,
+    "/registry": `a registry record for "${b.company}"`,
+    "/vendor-verify": `a registration for "${b.vendor}"`,
+    "/identity": `an identity record for "${b.company}"`,
+  };
+  const detail = [b.note, b.invalid_because, b.not_available, Array.isArray(b.notes) ? list(b.notes, 3) : null].filter((x) => typeof x === "string" && x).join(" ");
+  const cands = list(b.candidates);
+  const searched = list(b.searched, 8);
+  return {
+    answer: `Could not establish ${what[path] ?? "an answer"}${b.reason_code ? ` (${String(b.reason_code).replace(/_/g, " ")})` : ""}.${detail ? ` ${detail}${/[.!]$/.test(detail) ? "" : "."}` : ""}${cands ? ` Closest names: ${cands}.` : ""}${path === "/filings" ? " The count of filings found on SEC EDGAR is 0." : ""}${searched ? ` Searched: ${searched}.` : ""} No figures were guessed.`,
+    confidence: path === "/filings" ? 0.4 : path === "/vendor-verify" ? 0.3 : 0.1,
+    reason: `Every source listed was consulted and none held a record that matches the request exactly, so the fields are left empty instead of estimated${b.candidates ? "; similar names are listed so the caller can choose" : ""}.`,
+  };
+}
+
+/** The answer for a found record; when several registrants share the name the best is answered, the rest are named, and confidence falls. */
 export function explain(path: string, b: Body): { answer: string; confidence: number; reason: string } {
+  const out = explainBase(path, b);
+  if (path === "/financials" && Array.isArray(b.alternatives) && b.alternatives.length) {
+    return {
+      answer: `${out.answer} Other registrants share this name: ${list(b.alternatives, 3)}.`,
+      confidence: Math.max(0.3, out.confidence - 0.15),
+      reason: `${out.reason} The name matches several SEC registrants, so the closest is answered and the others are named.`,
+    };
+  }
+  return out;
+}
+
+function explainBase(path: string, b: Body): { answer: string; confidence: number; reason: string } {
   switch (path) {
     case "/financials": {
       if (b.asset_type === "market") {
@@ -59,17 +93,26 @@ export function explain(path: string, b: Body): { answer: string; confidence: nu
           ? ` Nothing was filed in this window${b.previous_filing_date ? `; the last one before it is dated ${b.previous_filing_date} (accession ${b.previous_accession})` : ""}.`
           : "";
       return {
-        answer: `${b.entity} has ${n} ${form}${n === 1 ? "" : "s"} between ${b.period_start} and ${b.period_end}.${latest}${none}`,
+        answer: `${b.entity} has ${n} ${form}${n === 1 ? "" : "s"} between ${b.period_start} and ${b.period_end}.${latest}${none}${Array.isArray(b.alternatives) && b.alternatives.length ? ` Other registrants share this name: ${list(b.alternatives, 3)}.` : ""}`,
         confidence: 0.99,
         reason: `Counted from SEC EDGAR's submissions record for CIK ${b.cik} by filing date, matching the form type exactly${Number(b.amendments_count) > 0 ? ` (${b.amendments_count} amendments in the window are reported separately)` : ""}; accession numbers and links are EDGAR's own.`,
       };
     }
     case "/registry": {
+      const alts = Array.isArray(b.alternatives) && b.alternatives.length ? ` Other registrations carry the same name: ${list(b.alternatives, 4)}.` : "";
+      const jn = b.jurisdiction_note ? ` Note: ${b.jurisdiction_note}.` : "";
+      if (b.lei == null) {
+        return {
+          answer: `${b.legal_name} (SIREN ${b.registration_id}) is ${b.active ? "active" : `inactive, ceased${b.dissolution_date ? ` on ${b.dissolution_date}` : ""}`}, registered in France at ${b.registered_address ?? "an address the register does not publish"}${b.incorporated ? `, created ${b.incorporated}` : ""}. It holds no LEI, so it is not in GLEIF.${alts}${jn}`,
+          confidence: alts ? 0.8 : 0.93,
+          reason: `Record from the French national company register (recherche-entreprises, INSEE/INPI) matched on the exact registered name; active is its administrative state (A = active, C = ceased).`,
+        };
+      }
       const parent = b.direct_parent_name ? ` Its direct parent is ${b.direct_parent_name} (${b.direct_parent_lei}).` : " GLEIF reports no parent for it.";
       return {
-        answer: `${b.legal_name} (LEI ${b.lei}) is ${b.active ? "active" : `inactive${b.dissolution_reason ? ` (${String(b.dissolution_reason).toLowerCase()})` : ""}`}, registered in ${b.jurisdiction} at ${b.registered_address}${b.incorporated ? `, incorporated ${b.incorporated}` : ""}. The LEI itself is ${String(b.lei_status).toLowerCase()}.${parent}`,
-        confidence: b.matched_by === "lei" || b.matched_by === "legal name" ? 0.97 : 0.9,
-        reason: `GLEIF golden-copy record matched on ${b.matched_by}; active reflects the entity status in the registry, which is separate from whether the LEI renewal is current (${b.lei_status}). No other entity shares the matched name in that jurisdiction.`,
+        answer: `${b.legal_name} (LEI ${b.lei}) is ${b.active ? "active" : `inactive${b.dissolution_reason ? ` (${String(b.dissolution_reason).toLowerCase()})` : ""}`}, registered in ${b.jurisdiction} at ${b.registered_address}${b.incorporated ? `, incorporated ${b.incorporated}` : ""}. The LEI itself is ${String(b.lei_status).toLowerCase()}.${parent}${alts}${jn}`,
+        confidence: (b.matched_by === "lei" || b.matched_by === "legal name" ? 0.97 : 0.9) - (alts ? 0.2 : 0) - (b.jurisdiction_note ? 0.1 : 0),
+        reason: `GLEIF golden-copy record matched on ${b.matched_by}; active reflects the entity status in the registry, which is separate from whether the LEI renewal is current (${b.lei_status}).${alts ? " Several entities share the name, so the active one with a current LEI is answered and the rest are named." : " No other entity shares the matched name in that jurisdiction."}`,
       };
     }
     case "/vendor-verify": {
@@ -78,7 +121,9 @@ export function explain(path: string, b: Body): { answer: string; confidence: nu
         ? b.tax_id_matched_on
           ? ` The tax id ${b.vat_number} matches the ${b.tax_id_matched_on}.`
           : ` The tax id ${b.vat_number} does not match the registrant's.`
-        : " No tax id was given, so only the registration was checked.";
+        : b.vat_number
+          ? ` The tax id ${b.vat_number} could not be checked against any register consulted, so it is not confirmed.`
+          : " No tax id was given, so only the registration was checked.";
       return {
         answer: `${b.valid ? "Valid" : "Not valid"}: ${b.registered_name} is registered with ${where}${b.jurisdiction ? ` (${b.jurisdiction})` : ""}${b.registered_address ? ` at ${b.registered_address}` : ""}.${id}${b.invalid_because ? ` Reason: ${b.invalid_because}.` : ""}`,
         confidence: b.tax_id_checked && b.tax_id_matched_on ? 0.96 : b.tax_id_checked ? 0.9 : 0.8,
@@ -87,17 +132,21 @@ export function explain(path: string, b: Body): { answer: string; confidence: nu
     }
     case "/identity": {
       const bits = [
-        b.industry ? `industry ${b.industry} (SIC ${b.sic})` : null,
+        b.industry ? `industry ${b.industry}${b.sic ? ` (SIC ${b.sic})` : ""}` : null,
         b.headquarters ? `headquarters ${b.headquarters}` : null,
+        b.domain ? `website ${b.domain}` : null,
         b.state_of_incorporation ? `incorporated in ${b.state_of_incorporation}` : null,
         b.tickers ? `ticker ${b.tickers}` : null,
         b.cik != null ? `CIK ${b.cik}` : null,
         b.lei ? `LEI ${b.lei}` : null,
       ].filter(Boolean);
+      const alts = Array.isArray(b.alternatives) && b.alternatives.length ? ` Other entities share this name: ${list(b.alternatives, 3)}.` : "";
+      const regs = b.cik != null && b.lei ? 0.93 : b.cik != null || b.lei ? 0.85 : 0.7;
+      const nameOnly = String(b.employee_count_source ?? "").includes("exact company name only");
       return {
-        answer: `${b.company}: ${bits.join("; ")}.${b.ultimate_parent_name ? ` Ultimate parent ${b.ultimate_parent_name}.` : ""} ${b.employee_count != null ? `Employees: ${num(b.employee_count, 0)}${b.employee_count_as_of ? ` as of ${b.employee_count_as_of}` : ""} (Wikidata).` : "No headcount is available for it."}`,
-        confidence: (b.cik != null && b.lei ? 0.93 : 0.8) - (b.employee_count != null ? 0.05 : 0),
-        reason: `Identity read from ${b.sources}; an entity is used only when its name pins to one registrant. ${b.employee_count != null ? "The headcount is the newest dated Wikidata employee statement (P1128) on the item matched by the company's LEI or SEC CIK, so it is community-maintained and can lag the company's own filings." : `Employee count is left out rather than estimated (${b.not_available}).`} Fields no source holds (web domain unless the filer declared one) are null.`,
+        answer: `${b.company}: ${bits.join("; ") || "no further attributes are published"}.${b.direct_parent_name ? ` Parent: ${b.direct_parent_name}.` : ""} ${b.employee_count != null ? `Employees: ${num(b.employee_count, 0)}${b.employee_count_as_of ? ` as of ${b.employee_count_as_of}` : ""} (Wikidata).` : "No headcount is published for it."}${alts}`,
+        confidence: Math.max(0.3, regs - (b.employee_count != null ? 0.05 : 0) - (nameOnly ? 0.1 : 0) - (alts ? 0.1 : 0)),
+        reason: `Identity read from ${b.sources || "the sources searched"}${b.matched_by ? `, matched on ${b.matched_by}` : ""}; an entity is used only when its name or domain pins to one record. ${b.employee_count != null ? `The headcount is the newest dated Wikidata employee statement (P1128) on ${b.employee_count_source}, so it is community-maintained and can lag the company's own filings.` : `Employee count is left out rather than estimated (${b.not_available}).`} Fields no source holds are null.`,
       };
     }
     default:

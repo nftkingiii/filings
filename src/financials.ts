@@ -255,7 +255,7 @@ export function createFinancials(ctx: Ctx, edgar: Edgar) {
       if (market) return market;
       // 4. a US-listed company; a bare name that is no registrant may still be a token
       try {
-        issuer = await edgar.resolve(input);
+        issuer = await edgar.resolve(input, true);
       } catch (e) {
         if (e instanceof HttpError && (e.code === "unknown_company" || e.code === "unknown_ticker")) {
           const t = await tokens.byName(name || input);
@@ -315,6 +315,7 @@ export function createFinancials(ctx: Ctx, edgar: Edgar) {
       cik: issuer.cik,
       ticker: primary.ticker,
       matched_by: issuer.matched_by,
+      alternatives: issuer.alternatives ?? [],
       market_cap_usd: marketCap,
       volume_24h_usd: primary.q.volume != null ? Math.round(primary.q.volume * primary.q.price) : null,
       price_usd: primary.q.price,

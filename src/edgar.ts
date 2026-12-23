@@ -5,6 +5,8 @@ export interface Issuer {
   name: string;
   tickers: string[];
   matched_by: "ticker" | "cik" | "name" | "name prefix";
+  /** other registrants the same words could mean, when the best of several was taken */
+  alternatives?: string[];
 }
 
 interface TickerRow {
@@ -74,7 +76,7 @@ export function createEdgar(ctx: Ctx) {
   };
 
   /** Ticker, CIK or company name -> one SEC registrant; several plausible registrants are refused with the list. */
-  async function resolve(raw: string): Promise<Issuer> {
+  async function resolve(raw: string, bestEffort = false): Promise<Issuer> {
     const input = raw.trim();
     if (!input) throw new HttpError(400, "missing_company");
     const d = await directory();
@@ -108,22 +110,29 @@ export function createEdgar(ctx: Ctx) {
     const core = coreName(name);
     const pick = (test: (r: TickerRow) => boolean): number[] => [...new Set(d.rows.filter(test).map((r) => r.cik_str))];
 
-    for (const [ciks, how] of [
+    // a name that carries its legal form ("NEXT PLC") is a complete name: it never stands for a longer one
+    const complete = normName(name) !== core;
+    const tiers: [number[], Issuer["matched_by"]][] = [
       [pick((r) => normName(r.title) === full), "name"],
       [pick((r) => coreName(r.title) === core), "name"],
-      [pick((r) => (coreName(r.title) + " ").startsWith(core + " ")), "name prefix"],
-    ] as const) {
+    ];
+    if (!complete) tiers.push([pick((r) => (coreName(r.title) + " ").startsWith(core + " ")), "name prefix"]);
+    for (const [ciks, how] of tiers) {
       if (ciks.length === 1) return issuerOf(d, ciks[0]!, how);
       if (ciks.length > 1) {
         const asTicker = tickerOf(name);
         if (asTicker && ciks.includes(asTicker.cik_str)) return issuerOf(d, asTicker.cik_str, "ticker");
-        throw new HttpError(409, "ambiguous_company", {
-          company: input,
-          candidates: ciks.slice(0, 10).map((c) => {
-            const i = issuerOf(d, c, how);
-            return `${i.name} (CIK ${c}, ${i.tickers.join("/")})`;
-          }),
-        });
+        const describe = (c: number): string => {
+          const i = issuerOf(d, c, how);
+          return `${i.name} (CIK ${c}, ${i.tickers.join("/")})`;
+        };
+        if (!bestEffort) throw new HttpError(409, "ambiguous_company", { company: input, candidates: ciks.slice(0, 10).map(describe) });
+        // the best of several: the plainest name (fewest extra words), then the lowest CIK, i.e. the oldest registrant
+        // (fewest words), then the registrant with more listed securities (a group parent over a small fund), then the oldest
+        const words = (c: number): number => coreName(issuerOf(d, c, how).name).split(" ").length;
+        const listed = (c: number): number => issuerOf(d, c, how).tickers.length;
+        const ranked = [...ciks].sort((a, b) => words(a) - words(b) || listed(b) - listed(a) || a - b);
+        return { ...issuerOf(d, ranked[0]!, how), alternatives: ranked.slice(1, 9).map(describe) };
       }
     }
 

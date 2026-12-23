@@ -1,4 +1,5 @@
 import { coreName, fetchJson, HttpError, normName, type Ctx } from "./core.ts";
+import { createFrance, type FrCompany } from "./fr.ts";
 
 const GLEIF = "https://api.gleif.org/api/v1/lei-records";
 const LEI_RE = /^[A-Z0-9]{18}[0-9]{2}$/;
@@ -17,7 +18,7 @@ for (const [k, v] of Object.entries({
   uk: "GB", "united kingdom": "GB", england: "GB", scotland: "GB", wales: "GB", "great britain": "GB", britain: "GB",
   usa: "US", "united states of america": "US", america: "US", "u s": "US", "u s a": "US",
   uae: "AE", korea: "KR", "south korea": "KR", russia: "RU", holland: "NL", "czech republic": "CZ", "hong kong": "HK",
-  "ivory coast": "CI", turkey: "TR", vietnam: "VN", taiwan: "TW",
+  "ivory coast": "CI", france: "FR", "french republic": "FR", turkey: "TR", vietnam: "VN", taiwan: "TW",
 })) COUNTRY_BY_NAME.set(k, v);
 
 /** "Japan", "UK", "United States of America" -> ISO 3166 alpha-2, or null. */
@@ -146,20 +147,53 @@ export function createRegistry(ctx: Ctx) {
 
   const describe = (r: Rec) => `${r.name} (LEI ${r.lei}, ${r.jurisdiction || r.country}, ${r.entity_status === "ACTIVE" ? "active" : r.entity_status.toLowerCase()}, LEI ${r.lei_status.toLowerCase()})`;
 
-  return async function registry(companyRaw: string, jurisdictionRaw: string): Promise<Record<string, unknown>> {
-    const input = companyRaw.trim();
+  const france = createFrance(ctx);
+  const notFound = (input: string, where: Where, searched: string[], extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    found: false,
+    company: input,
+    legal_name: null,
+    registration_id: null,
+    active: null,
+    jurisdiction: where.label || null,
+    registered_address: null,
+    incorporated: null,
+    searched,
+    ...extra,
+    as_of: new Date(ctx.now()).toISOString().slice(0, 10),
+  });
+
+  return async function registry(companyRaw: string, jurisdictionRaw: string, opts: { france?: boolean } = {}): Promise<Record<string, unknown>> {
+    let input = companyRaw.trim();
     if (!input) throw new HttpError(400, "missing_company");
-    const where = parseJurisdiction(jurisdictionRaw);
+    // "(Luxembourg)" after a name is a jurisdiction hint, not part of the legal name
+    let hint = jurisdictionRaw;
+    const paren = input.match(/^(.*\S)\s*\(([^()]+)\)\s*$/);
+    if (paren && !LEI_RE.test(input.toUpperCase())) {
+      input = paren[1]!.trim();
+      if (!hint.trim()) hint = paren[2]!.trim();
+    }
+    let where: Where;
+    let jurisdictionNote: string | null = null;
+    try {
+      where = parseJurisdiction(hint);
+    } catch {
+      where = { country: null, jurisdiction: null, label: "" };
+      jurisdictionNote = `the jurisdiction "${jurisdictionRaw}" is not one this registry recognises, so entities in every jurisdiction were considered`;
+    }
 
     let rec: Rec;
     let matched: string;
+    let alternatives: string[] = [];
+    const searched: string[] = [];
     const asLei = input.toUpperCase().replace(/^LEI[:\s]*/, "");
     if (LEI_RE.test(asLei)) {
+      searched.push(`GLEIF LEI ${asLei}`);
       const j = await gleif(`${GLEIF}/${asLei}`);
-      if (!j?.data) throw new HttpError(404, "unknown_lei", { lei: asLei });
+      if (!j?.data) return notFound(input, where, searched, { note: `GLEIF holds no record for LEI ${asLei}.` });
       rec = toRec(j.data);
       matched = "lei";
     } else {
+      searched.push(`GLEIF legal-name search${where.label ? ` in ${where.label}` : " worldwide"}`);
       const { recs, total } = await search(input, where);
       const full = normName(input);
       const core = coreName(input);
@@ -169,50 +203,59 @@ export function createRegistry(ctx: Ctx) {
       const tiers: [Rec[], string][] = [[byRegId, "registration number"], [exact, "legal name"], [loose, "legal name (ignoring legal form)"]];
       const tier = tiers.find(([t]) => t.length > 0);
       if (!tier) {
-        if (!recs.length) throw new HttpError(404, "company_not_found", { company: input, jurisdiction: where.label || null });
-        throw new HttpError(404, "no_exact_match", {
-          company: input,
-          jurisdiction: where.label || null,
-          note: "No registered legal name equals the query; closest names are listed, none is guessed.",
+        // not an LEI holder: France publishes every company in its national register
+        if (opts.france !== false && (where.country === "FR" || !where.country)) {
+          searched.push("French national company register (recherche-entreprises)");
+          let frFailed = false;
+          const fr = await france(input).catch(() => {
+            frFailed = true;
+            return null;
+          });
+          if (fr?.company) return frenchBody(ctx, input, fr.company, jurisdictionNote);
+          const similar = [...recs.slice(0, 6).map(describe), ...(fr?.similar ?? [])];
+          return notFound(input, where, searched, {
+            note: frFailed
+              ? "GLEIF holds no entity with this name and the French national register did not answer, so nothing is known about it."
+              : similar.length
+              ? "No registered legal name equals the query, so no record is given; the closest registered names are listed."
+              : "No registry searched holds an entity with this name.",
+            candidates: similar,
+            total_similar: total,
+            jurisdiction_note: jurisdictionNote,
+          });
+        }
+        return notFound(input, where, searched, {
+          note: recs.length ? "No registered legal name equals the query, so no record is given; the closest registered names are listed." : "GLEIF holds no entity with this name in that jurisdiction.",
           candidates: recs.slice(0, 8).map(describe),
           total_similar: total,
+          jurisdiction_note: jurisdictionNote,
         });
       }
       const [hits, how] = tier;
-      if (hits.length > 1) {
-        // an exact duplicate in one jurisdiction is still ambiguous; only a differing LEI status never decides it
-        throw new HttpError(409, "ambiguous_company", {
-          company: input,
-          jurisdiction: where.label || null,
-          note: "Several registered entities carry this name; give the jurisdiction (for example US-DE) or the LEI.",
-          candidates: hits.slice(0, 10).map(describe),
-          candidate_count: hits.length,
-        });
-      }
-      rec = hits[0]!;
+      // several entities with one legal name: the active one with a current LEI is answered, the others are named
+      const rank = (r: Rec): number => Number(r.entity_status === "ACTIVE") * 2 + Number(r.lei_status === "ISSUED");
+      const ordered = [...hits].sort((a, b) => rank(b) - rank(a));
+      rec = ordered[0]!;
+      alternatives = ordered.slice(1, 9).map(describe);
       matched = how;
     }
 
-    if (where.country && rec.country && rec.country !== where.country) {
-      throw new HttpError(409, "jurisdiction_mismatch", { company: rec.name, lei: rec.lei, asked: where.label, registered_in: rec.jurisdiction || rec.country });
-    }
-    if (where.jurisdiction && rec.jurisdiction && rec.jurisdiction !== where.jurisdiction) {
-      throw new HttpError(409, "jurisdiction_mismatch", { company: rec.name, lei: rec.lei, asked: where.label, registered_in: rec.jurisdiction });
-    }
-    if (rec.entity_status !== "ACTIVE" && rec.entity_status !== "INACTIVE") {
-      throw new HttpError(422, "entity_status_unknown", { company: rec.name, lei: rec.lei, entity_status: rec.entity_status || null });
+    let jurisdictionMismatch: string | null = null;
+    if ((where.country && rec.country && rec.country !== where.country) || (where.jurisdiction && rec.jurisdiction && rec.jurisdiction !== where.jurisdiction)) {
+      jurisdictionMismatch = `asked for ${where.label} but the record is registered in ${rec.jurisdiction || rec.country}`;
     }
 
     const [direct, ultimate] = await Promise.all([parent(rec.lei, "direct-parent"), parent(rec.lei, "ultimate-parent")]);
     const active = rec.entity_status === "ACTIVE";
 
     return {
+      found: true,
       company: input,
       legal_name: rec.name,
       registration_id: rec.lei,
       lei: rec.lei,
       active,
-      entity_status: rec.entity_status,
+      entity_status: rec.entity_status || "UNKNOWN",
       lei_status: rec.lei_status,
       jurisdiction: rec.jurisdiction || rec.country,
       registered_address: rec.legal_address,
@@ -232,8 +275,38 @@ export function createRegistry(ctx: Ctx) {
       ultimate_parent_lei: ultimate?.lei ?? null,
       ultimate_parent_name: ultimate?.name ?? null,
       matched_by: matched,
+      alternatives,
+      jurisdiction_note: jurisdictionMismatch ?? jurisdictionNote,
       source_url: `${GLEIF}/${rec.lei}`,
       as_of: rec.last_update ?? new Date(ctx.now()).toISOString().slice(0, 10),
     };
+  };
+}
+
+function frenchBody(ctx: Ctx, input: string, c: FrCompany, jurisdictionNote: string | null): Record<string, unknown> {
+  return {
+    found: true,
+    company: input,
+    legal_name: c.name,
+    registration_id: c.siren,
+    lei: null,
+    active: c.active,
+    entity_status: c.active ? "ACTIVE" : "CEASED",
+    lei_status: null,
+    jurisdiction: "FR",
+    registered_address: c.address,
+    incorporated: c.created,
+    national_registration_id: c.siren,
+    registration_authority: "Registre national des entreprises (INSEE / INPI), France",
+    dissolution_date: c.closed,
+    dissolution_reason: c.active ? null : "ceased activity (etat administratif C)",
+    main_activity_naf: c.naf,
+    direct_parent_name: null,
+    ultimate_parent_name: null,
+    matched_by: "name in the French national register",
+    alternatives: c.alternatives,
+    jurisdiction_note: jurisdictionNote,
+    source_url: `https://annuaire-entreprises.data.gouv.fr/entreprise/${c.siren}`,
+    as_of: new Date(ctx.now()).toISOString().slice(0, 10),
   };
 }

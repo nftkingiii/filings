@@ -27,6 +27,7 @@ export function replayFetch(entries: Record<string, Entry>): { fetch: FetchFn; m
   const f: FetchFn = async (url, init) => {
     const k = keyOf(url, init);
     const e = entries[k];
+    if (e && e.status === 0) throw new TypeError("recorded as unreachable");
     if (!e) {
       misses.push(k);
       throw new TypeError("not recorded");
@@ -38,7 +39,13 @@ export function replayFetch(entries: Record<string, Entry>): { fetch: FetchFn; m
 
 export function recordingFetch(real: FetchFn, entries: Record<string, Entry>): FetchFn {
   return async (url, init) => {
-    const res = await real(url, init);
+    let res: Response;
+    try {
+      res = await real(url, init);
+    } catch (err) {
+      entries[keyOf(url, init)] = { status: 0, body: "" };
+      throw err;
+    }
     const text = await res.text();
     entries[keyOf(url, init)] = { status: res.status, body: text };
     return mk({ status: res.status, body: text });
