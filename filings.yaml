@@ -2,21 +2,12 @@ version: "1"
 kind: miner
 slug: filings
 protocol: generic
-name: Filings SEC EDGAR Fundamentals, Filing Monitor and GLEIF Registry
+name: Filings SEC EDGAR Filing Monitor
 description: >
-  Company facts read straight from SEC EDGAR and GLEIF, refused when they cannot be pinned to one entity. Fundamentals
-  (revenue, net income, diluted EPS, shares outstanding, market cap) come from EDGAR XBRL company facts with the fiscal
-  period and filing accession; tickers resolve through EDGAR's company_tickers.json and an ambiguous name is refused
-  with its candidates. The filing monitor counts and lists an issuer's 10-K, 10-Q, 8-K and other forms in a period from
-  EDGAR's submissions record, with filing date, report period, accession and link; a form not yet filed returns a count of
-  zero. The registry lookup returns the GLEIF LEI record: legal name, LEI, entity status (separate from LEI renewal
-  status), jurisdiction, registered address, incorporation date and parents; ambiguous names are listed, never guessed.
-  Large crypto assets get market cap from CoinGecko cross-checked with Coinpaprika. Vendor verification resolves the
-  vendor to one SEC registrant and/or GLEIF entity and compares the tax id given with the identifiers those registers hold
-  (SEC employer id, GLEIF registration number, LEI): a match is valid, a different US employer id is invalid, and a number
-  no register holds is refused rather than guessed. Identity enrichment returns SIC industry, headquarters, CIK, tickers,
-  state of incorporation, LEI and parents, plus the employee count Wikidata holds for the same LEI or SEC CIK (newest dated
-  value, with its date); with no confident item or no value the count is null and the reason is given, never guessed. No API keys.
+  Counts and lists an SEC registrant's 10-K, 10-Q, 8-K, 13F and other filings in a period, read straight from SEC EDGAR's
+  submissions record, with filing date, report period, accession number and link. Company names and tickers resolve through
+  EDGAR's own company list, and an ambiguous name is refused with its candidates. A form not yet filed returns a count of
+  zero. No API keys.
 base_url: https://filings.up.railway.app
 
 rate_limit_per_sec: 2
@@ -27,35 +18,14 @@ circuit_cooldown_seconds: 30
 limitations:
   - code: MAX_PARAM_LENGTH
     message: every parameter must be at most 256 characters
-    param: asset
+    param: entity
     property: length
     value_num: 256
     operator: lte
   - code: US_FILERS_ONLY
-    message: fundamentals and filings cover SEC registrants with XBRL data; market cap needs a listed ticker and a share count dated within 400 days, otherwise the request is refused.
-  - code: GLEIF_ENTITIES_ONLY
-    message: registry lookups cover entities that hold or held an LEI; a name matching several entities is refused with a candidate list.
+    message: only companies that file with the US SEC are covered.
 
 endpoints:
-  - path: /financials
-    external_path: /financials
-    method: GET
-    description: >
-      FINANCIAL_DATA_GENERAL. Market capitalisation in US dollars for a US-listed company (shares outstanding from EDGAR
-      times the latest quote), with latest-fiscal-year revenue, net income, diluted EPS, fiscal period and filing
-      accession in metrics. Crypto tokens ("Render Token (RENDER)", Bitcoin) are answered from CoinGecko cross-checked with
-      Coinpaprika, with 24-hour volume. A country or "world" returns the total stock-market capitalisation of its listed
-      companies from the World Bank (most recent year, as_of is that year); volume_24h_usd there is an estimate (annual value
-      traded divided by 252) and is labelled as one in metrics. A symbol and name are checked against each other.
-    intents: [FINANCIAL_DATA_GENERAL]
-    params:
-      query:
-        required:
-          - name: asset
-            type: string
-            intents: ["*"]
-            description: "Company, token or market: a company name, ticker or CIK (Apple Inc. (AAPL)), a crypto token (Render Token (RENDER), Bitcoin) or a country (Japan)."
-
   - path: /filings
     external_path: /filings
     method: GET
@@ -80,69 +50,9 @@ endpoints:
             intents: ["*"]
             description: "SEC form type, for example 10-K, 10-Q, 8-K, 20-F, DEF 14A."
 
-  - path: /registry
-    external_path: /registry
-    method: GET
-    description: >
-      CORPORATE_REGISTRY_LOOKUP_GENERAL. GLEIF LEI record for a company: legal name, LEI, whether the entity is active,
-      jurisdiction, registered address, incorporation date and direct and ultimate parent.
-    intents: [CORPORATE_REGISTRY_LOOKUP_GENERAL]
-    params:
-      query:
-        required:
-          - name: company
-            type: string
-            intents: ["*"]
-            description: "Exact legal name or 20-character LEI."
-          - name: jurisdiction
-            type: string
-            intents: ["*"]
-            description: "Country or jurisdiction of registration, for example US, Delaware, GB, Germany."
-
-  - path: /vendor-verify
-    external_path: /vendor-verify
-    method: GET
-    description: >
-      VENDOR_VERIFY_GENERAL. Whether a vendor is a live registered entity and whether the tax id given belongs to it,
-      from SEC EDGAR (employer id) and GLEIF (registration number, LEI, entity status). Not a VAT-register lookup: a VAT
-      number neither register holds is refused with 422 tax_id_not_verifiable instead of being called valid or invalid.
-    intents: [VENDOR_VERIFY_GENERAL]
-    params:
-      query:
-        required:
-          - name: vendor
-            type: string
-            intents: ["*"]
-            description: "Vendor legal name, ticker or CIK."
-          - name: vat_number
-            type: string
-            intents: ["*"]
-            description: "Tax identifier: US employer identification number (94-2404110), national registration number or LEI."
-
-  - path: /identity
-    external_path: /identity
-    method: GET
-    description: >
-      B2B_IDENTITY_ENRICHMENT_GENERAL. Company identity from a name or a web domain, read from SEC EDGAR, GLEIF and
-      Wikidata: legal name, website, industry, headquarters, CIK, tickers, LEI, jurisdiction, parent, and employee_count
-      (dated, from Wikidata P1128). A domain is matched on the Wikidata official-website property; private companies and
-      subsidiaries are found by exact Wikidata label. Where nothing is found the reply is a 200 with found false, the
-      sources searched and low confidence; employee_count, industry and headquarters are null rather than estimated.
-    intents: [B2B_IDENTITY_ENRICHMENT_GENERAL]
-    params:
-      query:
-        required:
-          - name: company
-            type: string
-            intents: ["*"]
-            description: "Company name, ticker or CIK."
-
 input_schema:
   type: object
   properties:
-    asset:
-      type: string
-      description: Company, token or market (country).
     entity:
       type: string
       description: Company or ticker, optionally with a form type.
@@ -152,18 +62,71 @@ input_schema:
     form:
       type: string
       description: SEC form type.
-    company:
+
+output_schema:
+  type: object
+  description: Fields depend on the endpoint called; a field that does not apply is left out.
+  properties:
+    entity:
       type: string
-      description: Legal name or LEI.
-    jurisdiction:
+    query:
       type: string
-      description: Country or state of registration.
-    vendor:
+    cik:
+      type: number
+    tickers:
       type: string
-      description: Vendor legal name, ticker or CIK.
-    vat_number:
+    matched_by:
       type: string
-      description: Tax identifier (US EIN, registration number or LEI).
+    alternatives:
+      type: array
+    form:
+      type: string
+    period:
+      type: string
+    period_start:
+      type: string
+    period_end:
+      type: string
+    found:
+      type: boolean
+    filing_count:
+      type: number
+    filed:
+      type: boolean
+    filings:
+      type: array
+    urls:
+      type: array
+    filings_listed:
+      type: number
+    amendments_count:
+      type: number
+    latest_form:
+      type: string
+    latest_filing_date:
+      type: string
+    latest_report_period:
+      type: string
+    latest_accession:
+      type: string
+    latest_url:
+      type: string
+    previous_filing_date:
+      description: null when not available
+    previous_accession:
+      description: null when not available
+    previous_url:
+      description: null when not available
+    source_url:
+      type: string
+    as_of:
+      type: string
+    answer:
+      type: string
+    confidence:
+      type: number
+    reason:
+      type: string
 
 semantics:
   signal_mapping:
@@ -171,23 +134,9 @@ semantics:
     confidence_field: confidence
     reason_field: reason
   supported_intents:
-    - FINANCIAL_DATA_GENERAL
     - REGULATORY_FILING_MONITOR_GENERAL
-    - CORPORATE_REGISTRY_LOOKUP_GENERAL
-    - VENDOR_VERIFY_GENERAL
-    - B2B_IDENTITY_ENRICHMENT_GENERAL
 
 intent_mapping:
-  FINANCIAL_DATA_GENERAL:
-    endpoint: /financials
-    input:
-      asset: { from: asset }
-    output:
-      asset: { path: asset }
-      market_cap_usd: { path: market_cap_usd }
-      volume_24h_usd: { path: volume_24h_usd }
-      metrics: { path: metrics }
-      as_of: { path: as_of }
   REGULATORY_FILING_MONITOR_GENERAL:
     endpoint: /filings
     input:
@@ -198,36 +147,3 @@ intent_mapping:
       filing_count: { path: filing_count }
       filings: { path: filings }
       urls: { path: urls }
-  CORPORATE_REGISTRY_LOOKUP_GENERAL:
-    endpoint: /registry
-    input:
-      company: { from: company }
-      jurisdiction: { from: jurisdiction }
-    output:
-      legal_name: { path: legal_name }
-      registration_id: { path: registration_id }
-      active: { path: active }
-      jurisdiction: { path: jurisdiction }
-      registered_address: { path: registered_address }
-      incorporated: { path: incorporated }
-  VENDOR_VERIFY_GENERAL:
-    endpoint: /vendor-verify
-    input:
-      vendor: { from: vendor }
-      vat_number: { from: vat_number }
-    output:
-      vendor: { path: vendor }
-      vat_number: { path: vat_number }
-      valid: { path: valid }
-      registered_name: { path: registered_name }
-      registered_address: { path: registered_address }
-  B2B_IDENTITY_ENRICHMENT_GENERAL:
-    endpoint: /identity
-    input:
-      company: { from: company }
-    output:
-      company: { path: company }
-      domain: { path: domain }
-      industry: { path: industry }
-      headquarters: { path: headquarters }
-      employee_count: { path: employee_count }
