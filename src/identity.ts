@@ -1,4 +1,4 @@
-import { coreName, HttpError, normName, type Ctx, sameCompany, nameSpellings } from "./core.ts";
+import { coreName, formOf, HttpError, normName, type Ctx, sameCompany, nameSpellings } from "./core.ts";
 import type { Edgar } from "./edgar.ts";
 import { US_STATE_CODES, type createRegistry } from "./registry.ts";
 import { hostOf, type WdCompany, type WdCompanyFn } from "./wikidata.ts";
@@ -43,11 +43,25 @@ const tidy = (s: unknown): string | null => {
   return t ? t : null;
 };
 
+/** SEC EDGAR's own codes for places outside the US states (EDGAR state/country code table); an unknown code is left out, never shown raw. */
+const SEC_PLACES: Record<string, string> = {
+  Z4: "Canada", A0: "Alberta, Canada", A1: "British Columbia, Canada", A2: "Manitoba, Canada", A3: "New Brunswick, Canada",
+  A4: "Newfoundland, Canada", A5: "Nova Scotia, Canada", A6: "Ontario, Canada", A7: "Prince Edward Island, Canada",
+  A8: "Quebec, Canada", A9: "Saskatchewan, Canada", B0: "Yukon, Canada", X1: "United States", M0: "Japan", G7: "Denmark", Q8: "Norway",
+};
+export function secPlace(code: string | null): string | null {
+  if (!code) return null;
+  if (US_STATE_CODES.has(code)) return code;
+  return SEC_PLACES[code] ?? null;
+}
+
 function edgarAddress(a: any): string | null {
   if (!a) return null;
   const st = tidy(a.stateOrCountry);
   const us = st != null && US_STATE_CODES.has(st);
-  const parts = [a.street1, a.street2, a.city, st, a.zipCode, us ? "US" : null].map(tidy).filter(Boolean);
+  const place = st != null && !us ? secPlace(st) : null;
+  const zip = tidy(a.zipCode);
+  const parts = [a.street1, a.street2, a.city, us ? st : place, zip && !/^0+$/.test(zip) ? zip : null, us ? "US" : null].map(tidy).filter(Boolean);
   return parts.length ? parts.join(", ") : null;
 }
 
@@ -67,7 +81,16 @@ export function plausible(label: string, brand: string): boolean {
   return l.length >= 3 && b.length >= 3 && (l.includes(b) || b.includes(l));
 }
 
-export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry, wikidata?: WdCompanyFn) {
+export function createIdentity(ctx: Ctx, edgar: Edgar, registryRaw: Registry, wikidata?: WdCompanyFn) {
+  /** The registry, except that an unreachable source is reported in the result instead of ending the whole answer. */
+  const registry = async (...a: Parameters<Registry>): Promise<Body> => {
+    try {
+      return await registryRaw(...a);
+    } catch (e) {
+      if (e instanceof HttpError && e.status >= 500) return { found: false, upstream_failed: true };
+      throw e;
+    }
+  };
   async function edgarSide(input: string): Promise<(EdgarSide & { alternatives: string[] }) | null> {
     let issuer;
     try {
@@ -88,7 +111,7 @@ export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry, wikid
       ein: ein && /^\d{9}$/.test(ein) ? ein : null,
       sic: tidy(sub.sic),
       sic_description: tidy(sub.sicDescription),
-      state_of_incorporation: tidy(sub.stateOfIncorporation),
+      state_of_incorporation: secPlace(tidy(sub.stateOfIncorporation)),
       business_address: edgarAddress(sub.addresses?.business),
       website: tidy(sub.website),
       entity_type: tidy(sub.entityType),
@@ -97,17 +120,19 @@ export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry, wikid
     };
   }
 
-  async function gleifSide(name: string, jurisdiction: string): Promise<{ rec: Body | null; note: string | null }> {
+  async function gleifSide(name: string, jurisdiction: string): Promise<{ rec: Body | null; note: string | null; failed?: boolean }> {
     // SEC names are short forms ("MICROSOFT CORP"); GLEIF matches on the registered spelling ("MICROSOFT CORPORATION"),
     // so the bare name is tried too. The registry accepts only an entity whose name equals the query ignoring legal form.
     // The SEC state of incorporation is a hint only: a record registered elsewhere is still found by name alone.
-    const core = coreName(name);
+    // A name that carries a legal form is never retried without it: "Atlas Copco AB" must not become any "Atlas Copco" (a British Limited).
+    const core = formOf(name) ? "" : coreName(name);
     const tries: [string, string][] = [[name, jurisdiction], [name, ""], [core, jurisdiction], [core, ""]];
     const seen = new Set<string>();
     for (const [n, j] of tries) {
       if (!n || seen.has(`${n}|${j}`)) continue;
       seen.add(`${n}|${j}`);
       const body = await registry(n, j, { france: false });
+      if (body.upstream_failed) return { rec: null, note: "GLEIF was not reached (it did not answer after a retry), so no LEI, parent or registered address is given", failed: true };
       if (body.found === true) {
         const alts = (body.alternatives as string[] | undefined) ?? [];
         return { rec: body, note: alts.length ? `GLEIF lists ${alts.length + 1} entities with this legal name; the active one is used` : null };
@@ -145,6 +170,7 @@ export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry, wikid
     const searched: string[] = [];
     const notes: string[] = [];
     const host = hostOf(input);
+    let gleifFailed = false;
     const out: Profile = { edgar: null, gleif: null, gleif_note: null, wd: null, domain: host, searched, alternatives: [], notes };
 
     // Join the registries to whatever Wikidata found: by its CIK and LEI when it holds them, else by its exact label.
@@ -158,6 +184,7 @@ export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry, wikid
       for (const lei of w.leis.slice(0, 4)) {
         searched.push(`GLEIF LEI ${lei} (from Wikidata)`);
         const g = await registry(lei, "", { france: false });
+        if (g.upstream_failed) gleifFailed = true;
         if (g.found === true) pick.push(g);
       }
       const same = pick.filter((g) => coreName(String(g.legal_name)) === coreName(w.label) || normName(String(g.legal_name)).startsWith(normName(w.label)));
@@ -225,10 +252,12 @@ export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry, wikid
         const g = await gleifSide(e.name, st && US_STATE_CODES.has(st) ? `US-${st}` : "");
         out.gleif = g.rec;
         out.gleif_note = g.rec ? g.note : g.note;
+        if (g.failed) gleifFailed = true;
       } else {
         const g = await gleifSide(input, "");
         out.gleif = g.rec;
         out.gleif_note = g.note;
+        if (g.failed) gleifFailed = true;
         if (!g.rec) {
           if (wikidata) {
             searched.push(`Wikidata item labelled "${input}" (private companies and subsidiaries)`);
@@ -242,6 +271,7 @@ export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry, wikid
           if (!out.wd) {
             searched.push("French national company register (recherche-entreprises)");
             const g2 = await registry(input, "");
+            if (g2.upstream_failed) gleifFailed = true;
             if (g2.found === true) out.gleif = g2;
           }
         } else if (g.note) out.alternatives = (g.rec.alternatives as string[] | undefined) ?? [];
@@ -252,6 +282,9 @@ export function createIdentity(ctx: Ctx, edgar: Edgar, registry: Registry, wikid
       out.gleif_note = "the GLEIF record's name does not match the SEC registrant";
       out.gleif = null;
     }
+    if (gleifFailed) notes.push("GLEIF was not reached, so what follows comes from the other sources only");
+    // 502 only when every source failed: GLEIF was unreachable and nothing else identified the company
+    if (gleifFailed && !out.edgar && !out.gleif && !out.wd) throw new HttpError(502, "source_unreachable", { source: "api.gleif.org" });
     return out;
   };
 }

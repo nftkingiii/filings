@@ -79,6 +79,7 @@ export function createApp(ctx: Ctx = defaultCtx()) {
         };
       }
       if (e instanceof HttpError) return { status: e.status, body: { error: e.code, ...e.extra } };
+      if (process.env.FILINGS_DEBUG) console.error(e);
       return { status: 502, body: { error: "upstream_failure" } };
     }
   };

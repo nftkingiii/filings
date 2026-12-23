@@ -57,7 +57,12 @@ export async function fetchJson(ctx: Ctx, url: string, init?: RequestInit): Prom
   } catch {
     throw new HttpError(502, "source_unreachable", { source: new URL(url).host });
   }
-  const text = await res.text();
+  let text: string;
+  try {
+    text = await res.text(); // the body can stall after the headers arrived: the same timeout applies
+  } catch {
+    throw new HttpError(502, "source_unreachable", { source: new URL(url).host });
+  }
   let json: any = null;
   try {
     json = JSON.parse(text);
@@ -87,10 +92,21 @@ const SUFFIX: Record<string, string> = {
   "kabushiki kaisha": "kk",
   "kabushiki gaisha": "kk",
   "limited liability company": "llc",
+  aktiebolaget: "ab", // Swedish: "Aktiebolaget Volvo" is "Volvo AB" with the form in front
+  aktiebolag: "ab",
+  osakeyhtio: "oy",
+  osakeyhtiö: "oy",
+  aktieselskab: "as",
+  aksjeselskap: "as",
+  allmennaksjeselskap: "asa",
+  "sociedad limitada": "sl",
+  "societe par actions simplifiee": "sas",
+  "kommanditgesellschaft auf aktien": "kgaa",
 };
 const LEGAL_SUFFIXES = new Set([
   "inc", "corp", "co", "ltd", "llc", "plc", "lp", "llp", "sa", "ag", "se", "nv", "bv", "gmbh", "spa", "ab", "asa",
   "oyj", "as", "kk", "sas", "sarl", "srl", "pte", "pty", "bhd", "tbk", "ltda", "kgaa", "cv", "de",
+  "oy", "sl", "aps", "kg", "publ",
 ]);
 
 /** Lower-case, punctuation-free, with legal suffixes spelled one way ("Incorporated" -> "inc"). */
@@ -111,12 +127,14 @@ export function formOf(raw: string): string {
   const parts = normName(raw).split(" ");
   const forms: string[] = [];
   while (parts.length > 1 && LEGAL_SUFFIXES.has(parts[parts.length - 1]!)) forms.unshift(parts.pop()!);
-  return forms.join(" ");
+  const head = normName(raw).split(" ")[0]!;
+  if (!forms.length && parts.length > 1 && ["ab", "oy", "as", "asa"].includes(head)) forms.push(head); // a form written in front: "Aktiebolaget Volvo"
+  return forms.filter((f) => f !== "publ").join(" "); // "(publ)" says the company is listed, not what form it has
 }
 
 /** Spelled-out and abbreviated forms of the legal form at the end of a name, for searching a register that holds one spelling. */
 const FORM_SPELLINGS: [string, string[]][] = [
-  ["ag", ["Aktiengesellschaft"]], ["gmbh", ["Gesellschaft mit beschränkter Haftung"]], ["ltd", ["Limited"]], ["inc", ["Incorporated"]],
+  ["ab", ["Aktiebolag"]], ["as", ["Aksjeselskap"]], ["asa", ["Allmennaksjeselskap"]], ["oy", ["Osakeyhtiö"]], ["ag", ["Aktiengesellschaft"]], ["gmbh", ["Gesellschaft mit beschränkter Haftung"]], ["ltd", ["Limited"]], ["inc", ["Incorporated"]],
   ["corp", ["Corporation"]], ["co", ["Company"]], ["sa", ["Société Anonyme"]], ["spa", ["Società per Azioni"]], ["nv", ["Naamloze Vennootschap"]],
   ["bv", ["Besloten Vennootschap"]], ["kk", ["Kabushiki Kaisha"]], ["se", ["Societas Europaea"]], ["plc", ["Public Limited Company"]], ["llc", ["Limited Liability Company"]],
 ];
@@ -149,5 +167,6 @@ export function sameCompany(a: string, b: string): boolean {
 export function coreName(raw: string): string {
   const parts = normName(raw).split(" ");
   while (parts.length > 1 && LEGAL_SUFFIXES.has(parts[parts.length - 1]!)) parts.pop();
+  if (parts.length > 1 && ["ab", "oy", "as", "asa"].includes(parts[0]!)) parts.shift(); // "Aktiebolaget Volvo"
   return parts.join(" ");
 }

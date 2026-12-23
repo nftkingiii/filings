@@ -89,11 +89,17 @@ const SCENARIOS: { name: string; path: string; query: Record<string, string> }[]
   { name: "identity domain whose first Wikidata hit is a subsidiary (microsoft.com)", path: "/identity", query: { company: "microsoft.com" } },
   { name: "identity domain of a foreign filer (toyota.co.jp)", path: "/identity", query: { company: "toyota.co.jp" } },
   { name: "financials ADR filer gets no invented market cap (Toyota)", path: "/financials", query: { asset: "Toyota" } },
+  { name: "identity bare name prefers the group parent (Atlas Copco)", path: "/identity", query: { company: "Atlas Copco" } },
+  { name: "identity legal form keeps the right entity (Atlas Copco AB)", path: "/identity", query: { company: "Atlas Copco AB" } },
+  { name: "identity form written in front of the name (Volvo)", path: "/identity", query: { company: "Volvo" } },
+  { name: "identity SEC place code shown as a place (Shopify)", path: "/identity", query: { company: "Shopify" } },
+  { name: "identity Nordic legal forms (Novo Nordisk A/S)", path: "/identity", query: { company: "Novo Nordisk A/S" } },
+  { name: "identity Nordic legal forms (Nokia Oyj)", path: "/identity", query: { company: "Nokia Oyj" } },
   { name: "vendor not in any register", path: "/vendor-verify", query: { vendor: "Quuxbarbaz Holdings Intergalactic", vat_number: "GB123456789" } },
   { name: "identity unknown", path: "/identity", query: { company: "Quuxbarbaz Holdings Intergalactic" } },
 ];
 
-const KEEP_NAMES = /sap se|siemens|toyota|lvmh|tesla|apple|alphabet|microsoft|berkshire|tesla|quux|goldman|nvidia|plug power|vermilion/i;
+const KEEP_NAMES = /shopify|novo nordisk|equinor|sap se|siemens|toyota|lvmh|tesla|apple|alphabet|microsoft|berkshire|tesla|quux|goldman|nvidia|plug power|vermilion/i;
 const FACT_TAGS = new Set([
   "Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax", "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet",
   "RevenuesNetOfInterestExpense", "NetIncomeLoss", "ProfitLoss", "EarningsPerShareDiluted", "EarningsPerShareBasic", "EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding",

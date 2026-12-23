@@ -581,6 +581,73 @@ test("financials: a 20-F filer's ADR is never multiplied by the ordinary share c
   assert.equal(r.body.market_cap_usd, null);
 });
 
+test("identity: a bare name answers the group parent, a name with its form keeps the right entity, a form in front is understood", async () => {
+  const bare = (await replay("identity bare name prefers the group parent (Atlas Copco)")).r.body;
+  assert.equal(bare.legal_name, "ATLAS COPCO AKTIEBOLAG");
+  assert.ok((bare.alternatives as string[]).some((a) => /ATLAS COPCO LIMITED/.test(a))); // the British subsidiary is named, not chosen
+  const ab = (await replay("identity legal form keeps the right entity (Atlas Copco AB)")).r.body;
+  assert.equal(ab.legal_name, "ATLAS COPCO AKTIEBOLAG");
+  assert.equal(ab.jurisdiction, "SE");
+  const v = (await replay("identity form written in front of the name (Volvo)")).r.body;
+  assert.match(String(v.legal_name), /^Aktiebolaget Volvo/i);
+  assert.ok(v.headquarters);
+  for (const n of ["identity Nordic legal forms (Novo Nordisk A/S)", "identity Nordic legal forms (Nokia Oyj)"]) assert.equal((await replay(n)).r.body.found, true);
+});
+
+test("identity: Shopify's SEC code Z4 is shown as Canada", async () => {
+  const b = (await replay("identity SEC place code shown as a place (Shopify)")).r.body;
+  assert.equal(b.state_of_incorporation, "Canada");
+  assert.doesNotMatch(String(b.answer), /Z4/);
+});
+
+import { secPlace } from "../src/identity.ts";
+test("names: Nordic and other European legal forms are equal across spellings and positions, and never across different forms", () => {
+  for (const [a, b] of [["Atlas Copco AB", "Atlas Copco Aktiebolag"], ["Aktiebolaget Volvo", "Volvo AB"], ["Volvo AB (publ)", "Volvo AB"], ["Nokia Oyj", "NOKIA OYJ"], ["Equinor ASA", "EQUINOR ASA"], ["Novo Nordisk A/S", "Novo Nordisk AS"], ["Foo SAS", "FOO S.A.S."], ["Foo KGaA", "Foo KGAA"], ["Foo SpA", "Foo S.p.A."], ["Foo SL", "FOO S.L."], ["Atlas Copco", "Atlas Copco AB"]] as [string, string][]) {
+    assert.ok(sameCompany(a, b), `${a} = ${b}`);
+  }
+  for (const [a, b] of [["Atlas Copco AB", "Atlas Copco Limited"], ["Volvo AB", "Volvo Cars AB"], ["Nokia Oyj", "Nokia Corp"], ["Equinor ASA", "Equinor AS"]] as [string, string][]) {
+    assert.ok(!sameCompany(a, b), `${a} != ${b}`);
+  }
+});
+
+test("identity: SEC place codes are shown as places, and unknown codes are left out rather than shown raw", () => {
+  assert.equal(secPlace("Z4"), "Canada");
+  assert.equal(secPlace("DE"), "DE");
+  assert.equal(secPlace("ZZ"), null);
+  assert.equal(secPlace(null), null);
+});
+
+test("identity: when GLEIF cannot be reached the answer comes from the other sources and says so; 502 only if nothing else answers", async () => {
+  const s = recorded.find((x) => x.name === "identity Apple")!;
+  const noGleif = Object.fromEntries(Object.entries(s.entries).filter(([k]) => !k.includes("gleif.org")));
+  const { fetch } = replayFetch(noGleif);
+  const r = await createApp(ctxFor(fetch, s.now))("/identity", new URLSearchParams(s.query));
+  assert.equal(r.status, 200);
+  assert.equal(r.body.cik, 320193);
+  assert.equal(r.body.lei ?? null, null);
+  assert.match(String((r.body.notes as string[]).join(" ")), /GLEIF was not reached/);
+  const none = replayFetch({});
+  const dead = await createApp(ctxFor(none.fetch, s.now))("/identity", new URLSearchParams({ company: "Atlas Copco" }));
+  assert.equal(dead.status, 502);
+});
+
+test("registry: GLEIF is retried once after a failure", async () => {
+  const s = recorded.find((x) => x.name === "registry Apple Inc US")!;
+  const { fetch: base } = replayFetch(s.entries);
+  let failed = 0;
+  const f = async (url: string, init?: RequestInit) => {
+    if (failed < 1 && url.includes("gleif.org")) {
+      failed++;
+      throw new TypeError("network");
+    }
+    return base(url, init);
+  };
+  const r = await createApp(ctxFor(f as never, s.now))("/registry", new URLSearchParams(s.query));
+  assert.equal(failed, 1);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.found, true);
+});
+
 import { brandOf, plausible } from "../src/identity.ts";
 test("identity: brand and plausibility helpers", () => {
   assert.equal(brandOf("www.toyota.co.jp"), "toyota");

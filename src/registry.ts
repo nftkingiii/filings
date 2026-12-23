@@ -116,7 +116,14 @@ function toRec(r: any): Rec {
 
 export function createRegistry(ctx: Ctx) {
   async function gleif(url: string): Promise<any> {
-    const { status, json } = await fetchJson(ctx, url, { headers: { accept: "application/vnd.api+json" } });
+    // one retry: GLEIF sometimes stalls or answers 5xx for a second under load, then recovers
+    let r = await fetchJson(ctx, url, { headers: { accept: "application/vnd.api+json" } }).catch((e) => e as HttpError);
+    if (r instanceof HttpError || r.status === 429 || r.status >= 500) {
+      await ctx.sleep(700);
+      r = await fetchJson(ctx, url, { headers: { accept: "application/vnd.api+json" } }).catch((e) => e as HttpError);
+    }
+    if (r instanceof HttpError) throw r;
+    const { status, json } = r;
     if (status === 404) return null;
     if (status === 429) throw new HttpError(503, "gleif_rate_limited");
     if (status !== 200 || !json) throw new HttpError(502, "gleif_unavailable", { upstream_status: status });
@@ -259,7 +266,19 @@ export function createRegistry(ctx: Ctx) {
       const [hits, how] = tier;
       // several entities with one legal name: the active one with a current LEI is answered, the others are named
       const rank = (r: Rec): number => Number(r.entity_status === "ACTIVE") * 2 + Number(r.lei_status === "ISSUED");
-      const ordered = [...hits].sort((a, b) => rank(b) - rank(a));
+      let ordered = [...hits].sort((a, b) => rank(b) - rank(a));
+      if (ordered.length > 1 && how.startsWith("legal name (ignoring")) {
+        // several entities answer to the bare name ("Atlas Copco" is a Swedish AB and a British Limited): the group parent is the company
+        const top = ordered.slice(0, 6);
+        const ups = await Promise.all(top.map((r) => parent(r.lei, "ultimate-parent")));
+        const parents = new Set(ups.map((u) => u?.lei).filter(Boolean));
+        const roots = top.filter((r) => parents.has(r.lei));
+        if (roots.length >= 1) ordered = [...roots, ...ordered.filter((r) => !roots.includes(r))];
+        else {
+          const noParent = top.filter((r, i) => ups[i] == null);
+          if (noParent.length === 1) ordered = [noParent[0]!, ...ordered.filter((r) => r !== noParent[0])];
+        }
+      }
       rec = ordered[0]!;
       // a duplicate or annulled LEI of the same entity is not a second company
       alternatives = ordered.slice(1, 9).filter((r) => !/DUPLICATE|ANNULLED/.test(r.lei_status)).map(describe);
