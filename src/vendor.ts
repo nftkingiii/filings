@@ -1,4 +1,4 @@
-import { HttpError, sameCompany } from "./core.ts";
+import { day, HttpError, sameCompany } from "./core.ts";
 import { splitVat, vatPrefixOfCountry, type ViesFn } from "./vies.ts";
 import type { IdentityFn } from "./identity.ts";
 import { hostOf, type HeadcountFn, type WdCompany, type WdCompanyFn } from "./wikidata.ts";
@@ -18,7 +18,7 @@ function taxIdForms(raw: string): { all: Set<string>; ein: string | null } {
 }
 
 /** VENDOR_VERIFY_GENERAL: is this vendor a live registered entity, and does the tax id it gave belong to it. */
-export function createVendor(profile: IdentityFn, vies?: ViesFn) {
+export function createVendor(profile: IdentityFn, vies?: ViesFn, now: () => number = Date.now) {
   return async function vendor(vendorRaw: string, vatRaw: string): Promise<Body> {
     const name = vendorRaw.trim();
     if (!name) throw new HttpError(400, "missing_vendor");
@@ -39,7 +39,7 @@ export function createVendor(profile: IdentityFn, vies?: ViesFn) {
         invalid_because: "no SEC EDGAR or GLEIF record exists for this name, so the registration could not be confirmed",
         searched: p.searched,
         notes: p.notes,
-        as_of: new Date().toISOString().slice(0, 10),
+        as_of: day(now()),
       };
     }
 
@@ -141,7 +141,7 @@ export function createVendor(profile: IdentityFn, vies?: ViesFn) {
 }
 
 /** B2B_IDENTITY_ENRICHMENT_GENERAL: identity from SEC EDGAR, GLEIF and Wikidata, found by company name or web domain. */
-export function createEnrich(profile: IdentityFn, headcount: HeadcountFn, wikidata?: WdCompanyFn) {
+export function createEnrich(profile: IdentityFn, headcount: HeadcountFn, wikidata?: WdCompanyFn, now: () => number = Date.now) {
   return async function enrich(companyRaw: string): Promise<Body> {
     const input = companyRaw.trim();
     const p = await profile(input);
@@ -162,7 +162,7 @@ export function createEnrich(profile: IdentityFn, headcount: HeadcountFn, wikida
         searched,
         not_available: "employee_count, industry and headquarters: no source consulted holds this company",
         notes,
-        as_of: new Date().toISOString().slice(0, 10),
+        as_of: day(now()),
       };
     }
 
@@ -236,7 +236,7 @@ export function createEnrich(profile: IdentityFn, headcount: HeadcountFn, wikida
       not_available: count == null ? `employee_count: ${countWhy ?? "no source holds a headcount for it"}` : null,
       employee_count_note: count != null ? countWhy : null,
       source_url: e ? `https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=${e.cik}` : g ? (g.source_url as string) : w ? `https://www.wikidata.org/wiki/${w.item}` : null,
-      as_of: (g?.as_of as string | undefined) ?? new Date().toISOString().slice(0, 10),
+      as_of: (g?.as_of as string | undefined) ?? day(now()),
     };
   };
 }

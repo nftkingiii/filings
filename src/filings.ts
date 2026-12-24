@@ -1,4 +1,4 @@
-import { HttpError, type Ctx } from "./core.ts";
+import { day, HttpError, type Ctx } from "./core.ts";
 import { archiveUrl, type Edgar } from "./edgar.ts";
 import { parsePeriod } from "./period.ts";
 
@@ -85,14 +85,15 @@ function rowsOf(block: any): Row[] {
 }
 
 const MAX_LISTED = 100;
+const PERIODIC = /^(10-K|10-KT|10-Q|20-F|40-F)(\/A)?$/;
 
 export function createFilings(ctx: Ctx, edgar: Edgar, registry?: (company: string, jurisdiction: string) => Promise<Record<string, unknown>>) {
   return async function filings(entityRaw: string, periodRaw: string, formRaw: string): Promise<Record<string, unknown>> {
     const entity = entityRaw.trim();
     if (!entity) throw new HttpError(400, "missing_entity");
     const split = splitEntity(entity);
-    const form = formRaw.trim() ? normForm(formRaw) : split.form;
     const period = parsePeriod(periodRaw, ctx.now());
+    const form = formRaw.trim() ? normForm(formRaw) : (split.form ?? (period.form ? normForm(period.form) : null));
 
     // Not a registrant: say so, show what else holds the name, and report zero SEC filings rather than refusing.
     const notRegistrant = async (note: string): Promise<Record<string, unknown>> => {
@@ -101,7 +102,7 @@ export function createFilings(ctx: Ctx, edgar: Edgar, registry?: (company: strin
       if (registry) {
         searched.push("GLEIF legal-name search");
         const g = await registry(split.company || entity, "").catch(() => null);
-        if (g?.found) elsewhere = `${g.legal_name} exists in GLEIF (LEI ${g.lei}, ${g.jurisdiction}) but is not an SEC registrant, so it files with its home regulator, not on EDGAR`;
+        if (g?.found) elsewhere = `${g.legal_name} exists in GLEIF (LEI ${g.lei}, ${g.jurisdiction}) but is not in EDGAR's list of registrants with a ticker${/^US\b/.test(String(g.jurisdiction)) ? "" : ", so it probably files with its home regulator instead"}`;
       }
       return {
         found: false,
@@ -128,7 +129,7 @@ export function createFilings(ctx: Ctx, edgar: Edgar, registry?: (company: strin
       issuer = await edgar.resolve(split.company || entity, true);
     } catch (e) {
       if (e instanceof HttpError && (e.code === "unknown_company" || e.code === "unknown_ticker")) {
-        return notRegistrant(e.code === "unknown_ticker" ? `no SEC registrant trades under the ticker ${(e.extra.ticker as string | undefined) ?? ""}` : `no SEC registrant is named "${split.company || entity}"`);
+        return notRegistrant(e.code === "unknown_ticker" ? `no company in EDGAR's ticker list trades under ${(e.extra.ticker as string | undefined) ?? ""}` : `no company in EDGAR's ticker list is named "${split.company || entity}"`);
       }
       throw e;
     }
@@ -138,9 +139,14 @@ export function createFilings(ctx: Ctx, edgar: Edgar, registry?: (company: strin
     let rows = rowsOf(sub.filings?.recent);
     // the "recent" block holds about the last 1,000 filings; older ones live in extra files
     const oldest = rows.length ? rows[rows.length - 1]!.filed : "9999";
-    if (period.start < oldest) {
+    // the newest few are already in the recent block, so "latest" does not load a whole history
+    const wanted = period.latest ? 1 : (period.take ?? Infinity);
+    const enough = rows.filter((r) => (!form || r.form === form) && r.filed <= period.end).length >= wanted;
+    // a report is filed some months after the fiscal year it covers
+    const until = period.fiscalEnd ? day(Date.parse(period.fiscalEnd) + 200 * 86_400_000) : period.end;
+    if (period.start < oldest && !enough) {
       for (const f of (sub.filings?.files ?? []) as { name: string; filingFrom: string; filingTo: string }[]) {
-        if (f.filingTo < period.start || f.filingFrom > period.end) continue;
+        if (f.filingTo < period.start || f.filingFrom > until) continue;
         const more = await edgar.extraSubmissions(f.name);
         if (more) rows = rows.concat(rowsOf(more));
       }
@@ -149,8 +155,16 @@ export function createFilings(ctx: Ctx, edgar: Edgar, registry?: (company: strin
 
     const ofForm = form ? rows.filter((r) => r.form === form) : rows;
     let hits = ofForm.filter((r) => r.filed >= period.start && r.filed <= period.end);
+    // "10-K for the fiscal year ended D" asks for the report covering that year, which is filed after it ends
+    const covers = period.fiscalEnd ? rows.filter((r) => PERIODIC.test(r.form) && r.report && Math.abs(Date.parse(r.report) - Date.parse(period.fiscalEnd!)) <= 7 * 86_400_000) : [];
+    const byReport = !!(period.fiscalEnd && form && PERIODIC.test(form));
+    if (byReport) hits = covers.filter((r) => r.form === form);
     if (period.latest) hits = hits.slice(0, 1);
-    const amendments = form && !form.endsWith("/A") ? rows.filter((r) => r.form === `${form}/A` && r.filed >= period.start && r.filed <= period.end).length : 0;
+    if (period.take) hits = hits.slice(0, period.take);
+    const cover = covers.find((r) => !r.form.endsWith("/A")) ?? null;
+    // for "latest", only amendments since the oldest filing shown are relevant
+    const amendedFrom = (period.latest || period.take) && hits.length ? hits[hits.length - 1]!.filed : period.start;
+    const amendments = form && !form.endsWith("/A") ? rows.filter((r) => r.form === `${form}/A` && r.filed >= amendedFrom && r.filed <= period.end).length : 0;
     const before = hits.length ? null : ofForm.find((r) => r.filed < period.start) ?? null;
 
     const title = (r: Row) =>
@@ -177,6 +191,8 @@ export function createFilings(ctx: Ctx, edgar: Edgar, registry?: (company: strin
       urls: listed.map((r) => archiveUrl(issuer.cik, r.accn, r.doc)),
       filings_listed: listed.length,
       amendments_count: amendments,
+      selection: byReport ? `report covering the period ended ${period.fiscalEnd}` : period.latest ? "latest" : period.take ? `latest ${period.take}` : "filed in the period",
+      ...(cover ? { period_report: title(cover), period_report_url: archiveUrl(issuer.cik, cover.accn, cover.doc) } : {}),
       latest_form: newest?.form ?? null,
       latest_filing_date: newest?.filed ?? null,
       latest_report_period: newest?.report || null,

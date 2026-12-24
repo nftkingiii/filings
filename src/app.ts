@@ -29,8 +29,8 @@ export function createApp(ctx: Ctx = defaultCtx()) {
   const filings = createFilings(ctx, edgar, registry);
   const wikidata = createWikidataCompany(ctx);
   const profile = createIdentity(ctx, edgar, registry, wikidata);
-  const vendor = createVendor(profile, createVies(ctx));
-  const enrich = createEnrich(profile, createWikidata(ctx), wikidata);
+  const vendor = createVendor(profile, createVies(ctx), ctx.now);
+  const enrich = createEnrich(profile, createWikidata(ctx), wikidata, ctx.now);
   const p = (q: URLSearchParams, k: string): string => q.get(k) ?? "";
 
   const routes: Record<string, (q: URLSearchParams) => Promise<Record<string, unknown>>> = {

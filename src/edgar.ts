@@ -41,6 +41,9 @@ interface Directory {
 // Words that describe the question rather than name the company.
 const NOISE = /\b(stock|stocks|shares?|equity|company|corporation's|sec|edgar|filings?|fundamentals|financials?|market cap(italisation|italization)?|ticker|nyse|nasdaq)\b/gi;
 
+/** EDGAR marks same-named registrants with a state or similar tag, "QUALCOMM INC/DE"; it is not part of the name. */
+const bare = (title: string): string => title.replace(/\s*\/\s*[A-Z]{2,4}\s*\/?\s*$/i, "").trim() || title;
+
 export function createEdgar(ctx: Ctx) {
   const dirCache = new TtlCache<Directory>(12 * 3600_000, ctx.now, 2);
   const docCache = new TtlCache<any>(30 * 60_000, ctx.now, 200);
@@ -75,8 +78,37 @@ export function createEdgar(ctx: Ctx) {
     return { cik, name: rows[0]?.title ?? "", tickers: rows.map((r) => r.ticker), matched_by };
   };
 
-  /** Ticker, CIK or company name -> one SEC registrant; several plausible registrants are refused with the list. */
+  /**
+   * Ticker, CIK or company name -> one SEC registrant. Text that mixes them, "XOM (EXXON MOBIL CORP, CIK 0000034088)",
+   * is read piece by piece: a stated CIK first, then the whole text, then what is outside and inside the brackets.
+   */
   async function resolve(raw: string, bestEffort = false): Promise<Issuer> {
+    const cik = raw.match(/\bcik\s*(?:no\.?|number|#)?\s*[:=]?\s*0*(\d{1,10})\b/i);
+    if (cik) {
+      try {
+        return await resolveOne(cik[1]!, bestEffort);
+      } catch (e) {
+        if (!(e instanceof HttpError && e.code === "unknown_company")) throw e;
+      }
+    }
+    const text = raw.replace(/\bcik\s*(?:no\.?|number|#)?\s*[:=]?\s*\d{1,10}\b/gi, " ").replace(/[,;:\s]+(?=\)|$)/g, "").trim() || raw;
+    const inside = [...text.matchAll(/\(([^)]*)\)/g)].flatMap((m) => m[1]!.split(/[,;]/));
+    const outside = text.replace(/\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
+    const pieces = [text, outside, ...inside, ...outside.split(/\s*[;|]\s*|\s+-\s+/)].map((s) => s.replace(/^(?:formerly|fka|aka|d\/b\/a|dba|(?:nyse|nasdaq|amex|otc)(?:\s*(?:gs|gm|cm|american|arca))?\s*:)\s*/i, "").trim());
+    let first: unknown;
+    for (const piece of [...new Set(pieces)]) {
+      if (piece.length < 1) continue;
+      try {
+        return await resolveOne(piece, bestEffort);
+      } catch (e) {
+        if (!(e instanceof HttpError && (e.code === "unknown_company" || e.code === "unknown_ticker"))) throw e;
+        first ??= e;
+      }
+    }
+    throw first ?? new HttpError(400, "missing_company");
+  }
+
+  async function resolveOne(raw: string, bestEffort = false): Promise<Issuer> {
     const input = raw.trim();
     if (!input) throw new HttpError(400, "missing_company");
     const d = await directory();
@@ -105,7 +137,7 @@ export function createEdgar(ctx: Ctx) {
       if (row) return issuerOf(d, row.cik_str, "ticker");
     }
 
-    const name = input.replace(NOISE, " ").replace(/\s+/g, " ").trim() || input;
+    const name = bare(input).replace(NOISE, " ").replace(/\s+/g, " ").trim() || input;
     const full = normName(name);
     const core = coreName(name);
     const pick = (test: (r: TickerRow) => boolean): number[] => [...new Set(d.rows.filter(test).map((r) => r.cik_str))];
@@ -113,10 +145,10 @@ export function createEdgar(ctx: Ctx) {
     // a name that carries its legal form ("NEXT PLC") is a complete name: it never stands for a longer one
     const complete = normName(name) !== core;
     const tiers: [number[], Issuer["matched_by"]][] = [
-      [pick((r) => normName(r.title) === full), "name"],
-      [pick((r) => sameCompany(r.title, name)), "name"],
+      [pick((r) => normName(bare(r.title)) === full), "name"],
+      [pick((r) => sameCompany(bare(r.title), name)), "name"],
     ];
-    if (!complete) tiers.push([pick((r) => (coreName(r.title) + " ").startsWith(core + " ")), "name prefix"]);
+    if (!complete) tiers.push([pick((r) => (coreName(bare(r.title)) + " ").startsWith(core + " ")), "name prefix"]);
     for (const [ciks, how] of tiers) {
       if (ciks.length === 1) return issuerOf(d, ciks[0]!, how);
       if (ciks.length > 1) {

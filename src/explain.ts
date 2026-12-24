@@ -90,10 +90,20 @@ function explainBase(path: string, b: Body): { answer: string; confidence: numbe
         : "";
       const none =
         n === 0
-          ? ` Nothing was filed in this window${b.previous_filing_date ? `; the last one before it is dated ${b.previous_filing_date} (accession ${b.previous_accession})` : ""}.`
+          ? ` Nothing was filed ${String(b.selection ?? "").startsWith("report covering") ? "for it" : "in this window"}${b.previous_filing_date ? `; the last one before it is dated ${b.previous_filing_date} (accession ${b.previous_accession})` : ""}.`
           : "";
+      const sel = String(b.selection ?? "");
+      const lead =
+        n > 0 && sel === "latest"
+          ? `${b.entity}'s latest ${form} is dated ${b.latest_filing_date} (accession ${b.latest_accession}${b.latest_report_period ? `, period ${b.latest_report_period}` : ""}): ${b.latest_url}.`
+          : n > 0 && sel.startsWith("latest ")
+            ? `${b.entity}'s ${sel} ${form}s, newest first: ${list(b.filings, 5)}. Newest: ${b.latest_url}.`
+            : sel.startsWith("report covering")
+              ? `${b.entity} filed ${n} ${form}${n === 1 ? "" : "s"} as the ${sel}.${latest}`
+              : `${b.entity} has ${n} ${form}${n === 1 ? "" : "s"} between ${b.period_start} and ${b.period_end}.${latest}`;
+      const cover = b.period_report && !sel.startsWith("report covering") ? ` The report covering that period: ${b.period_report}: ${b.period_report_url}.` : "";
       return {
-        answer: `${b.entity} has ${n} ${form}${n === 1 ? "" : "s"} between ${b.period_start} and ${b.period_end}.${latest}${none}${Array.isArray(b.alternatives) && b.alternatives.length ? ` Other registrants share this name: ${list(b.alternatives, 3)}.` : ""}`,
+        answer: `${lead}${none}${cover}${Array.isArray(b.alternatives) && b.alternatives.length ? ` Other registrants share this name: ${list(b.alternatives, 3)}.` : ""}`,
         confidence: 0.99,
         reason: `Counted from SEC EDGAR's submissions record for CIK ${b.cik} by filing date, matching the form type exactly${Number(b.amendments_count) > 0 ? ` (${b.amendments_count} amendments in the window are reported separately)` : ""}; accession numbers and links are EDGAR's own.`,
       };

@@ -158,7 +158,7 @@ test("filings: unknown ticker and unparseable period are refused", async () => {
   assert.equal(t.r.status, 200);
   assert.equal(t.r.body.found, false);
   assert.equal(t.r.body.filing_count, 0);
-  assert.match(String(t.r.body.note), /no SEC registrant trades under the ticker ZZZQX/);
+  assert.match(String(t.r.body.note), /ticker list trades under ZZZQX/);
   const p = await replay("filings bad period");
   assert.equal(p.r.status, 400);
   assert.equal(p.r.body.error, "unknown_period");
@@ -511,7 +511,7 @@ test("filings: a company that is not an SEC registrant gets zero filings and a p
   assert.equal(r.body.found, false);
   assert.equal(r.body.filing_count, 0);
   assert.deepEqual(r.body.filings, []);
-  assert.match(String(r.body.note), /not an SEC registrant/);
+  assert.match(String(r.body.note), /not in EDGAR.s list of registrants with a ticker, so it probably files with its home regulator/);
   assert.match(String(r.body.answer), /Could not establish SEC filings for "NEXT PLC"/);
 });
 
@@ -874,4 +874,56 @@ test("filings.yaml: intents, endpoints and mapped output paths match what the se
       assert.ok(spec.from in y.input_schema.properties, `${intent} reads ${spec.from}`);
     }
   }
+});
+
+test("period parser reads the wordings real questions use", () => {
+  const now = Date.UTC(2026, 11, 17, 9, 0);
+  const at = (q: string) => { const p = parsePeriod(q, now); return [p.start, p.end]; };
+  const cases: [string, string, string][] = [
+    ["1 January to 31 March 2025", "2025-01-01", "2025-03-31"],
+    ["fiscal year ended 1 February 2025", "2024-02-02", "2025-02-01"],
+    ["November to February 2025", "2024-11-01", "2025-02-28"],
+    ["May 1-15, 2025", "2025-05-01", "2025-05-15"],
+    ["H1 2025", "2025-01-01", "2025-06-30"],
+    ["3Q25", "2025-07-01", "2025-09-30"],
+    ["quarter ended June 30, 2025", "2025-04-01", "2025-06-30"],
+    ["01/31/2025", "2025-01-31", "2025-01-31"],
+    ["year to date", "2026-01-01", "2026-12-17"],
+    ["2023-2024", "2023-01-01", "2024-12-31"],
+    ["filings made between 2025-07-01 and 2025-09-30", "2025-07-01", "2025-09-30"],
+    ["the week of 5 May 2025", "2025-05-05", "2025-05-11"],
+  ];
+  for (const [q, a, b] of cases) assert.deepEqual(at(q), [a, b], q);
+  const q = parsePeriod("latest 10-Q", now);
+  assert.equal(q.latest, true);
+  assert.equal(q.form, "10-Q");
+  assert.equal(parsePeriod("last 5 10-Qs", now).take, 5);
+  for (const bad of ["whenever the moon", "30 February 2025", "2025-13-01"]) assert.throws(() => parsePeriod(bad, now), /unknown_period/, bad);
+});
+
+test("filings: a question naming ticker, name and CIK together finds the company, and a fiscal year finds the report filed after it", async () => {
+  const files: Record<string, unknown> = {
+    "https://www.sec.gov/files/company_tickers.json": { 0: { cik_str: 77, ticker: "QQX", title: "QUIXOTE CORP/DE" }, 1: { cik_str: 78, ticker: "OTH", title: "Other Co" } },
+    "https://data.sec.gov/submissions/CIK0000000077.json": {
+      cik: "77", name: "QUIXOTE CORP/DE", tickers: ["QQX"],
+      filings: { files: [], recent: {
+        accessionNumber: ["a-4", "a-3", "a-2", "a-1"], form: ["10-Q", "10-K", "8-K", "10-K"],
+        filingDate: ["2025-06-05", "2025-03-25", "2025-01-10", "2024-03-26"], reportDate: ["2025-05-03", "2025-02-01", "2025-01-09", "2024-02-03"],
+        primaryDocument: ["d", "c", "b", "a"], primaryDocDescription: ["", "", "", ""] } },
+    },
+  };
+  const app = createApp(ctxFor(async (url) => (files[String(url)] ? new Response(JSON.stringify(files[String(url)])) : new Response("{}", { status: 404 })), Date.UTC(2026, 11, 24)));
+  const ask = async (entity: string, period: string) => (await app("/filings", new URLSearchParams({ entity, period }))).body;
+  for (const who of ["QQX (QUIXOTE CORP, CIK 0000000077)", "Quixote Corp", "Quixote Corp (NASDAQ: QQX)", "Quixote (QQX)", "QUIXOTE CORP/DE"]) {
+    const b = await ask(who, "latest 10-Q");
+    assert.equal(b.cik, 77, who);
+    assert.equal(b.latest_accession, "a-4", who);
+    assert.equal(b.filing_count, 1, who);
+  }
+  const k = await ask("Quixote 10-K", "fiscal year ended 1 February 2025");
+  assert.equal(k.filing_count, 1);
+  assert.equal(k.latest_accession, "a-3");
+  const all = await ask("Quixote Corp", "fiscal year ended 1 February 2025");
+  assert.equal(all.filing_count, 2);
+  assert.match(String(all.answer), /The report covering that period: 10-K .*a-3/);
 });
